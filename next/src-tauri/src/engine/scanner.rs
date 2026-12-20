@@ -1,5 +1,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
+use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
 use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::UNICODE_STRING;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Foundation::LPARAM;
 use windows::core::PWSTR;
@@ -100,6 +103,145 @@ unsafe fn get_process_window_title(target_pid: u32) -> Option<String> {
     state.title
 }
 
+/// The full command line of the process behind `handle`, which needs only
+/// `PROCESS_QUERY_LIMITED_INFORMATION` (Windows 8.1+), so elevated players work.
+unsafe fn get_process_command_line(handle: HANDLE) -> Option<String> {
+    let mut needed: u32 = 0;
+    // The first call fails with the size the buffer needs.
+    let _ = NtQueryInformationProcess(
+        handle,
+        ProcessCommandLineInformation,
+        std::ptr::null_mut(),
+        0,
+        &mut needed,
+    );
+    if (needed as usize) < std::mem::size_of::<UNICODE_STRING>() {
+        return None;
+    }
+    // u64 elements keep the buffer aligned for the UNICODE_STRING header.
+    let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+    let status = NtQueryInformationProcess(
+        handle,
+        ProcessCommandLineInformation,
+        buf.as_mut_ptr().cast(),
+        (buf.len() * 8) as u32,
+        &mut needed,
+    );
+    if status.is_err() {
+        return None;
+    }
+    let us = &*(buf.as_ptr() as *const UNICODE_STRING);
+    if us.Buffer.is_null() || us.Length == 0 {
+        return None;
+    }
+    // The string's buffer points into `buf`, just past the header.
+    let chars = std::slice::from_raw_parts(us.Buffer.0, us.Length as usize / 2);
+    Some(String::from_utf16_lossy(chars))
+}
+
+/// Split a Windows command line into arguments the way the MSVC runtime does:
+/// whitespace separates outside quotes, `2n` backslashes before a quote become
+/// `n` and the quote toggles quoting, `2n+1` become `n` and a literal quote,
+/// and `""` inside quotes is a literal quote.
+pub fn split_command_line(line: &str) -> Vec<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_arg = false;
+    let mut quoted = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            ' ' | '\t' if !quoted => {
+                if in_arg {
+                    args.push(std::mem::take(&mut cur));
+                    in_arg = false;
+                }
+                i += 1;
+            }
+            '\\' => {
+                let start = i;
+                while i < chars.len() && chars[i] == '\\' {
+                    i += 1;
+                }
+                let n = i - start;
+                in_arg = true;
+                if i < chars.len() && chars[i] == '"' {
+                    cur.extend(std::iter::repeat_n('\\', n / 2));
+                    if n % 2 == 1 {
+                        cur.push('"');
+                        i += 1;
+                    }
+                    // Even: leave the quote for the next iteration.
+                } else {
+                    cur.extend(std::iter::repeat_n('\\', n));
+                }
+            }
+            '"' => {
+                in_arg = true;
+                if quoted && chars.get(i + 1) == Some(&'"') {
+                    cur.push('"');
+                    i += 2;
+                } else {
+                    quoted = !quoted;
+                    i += 1;
+                }
+            }
+            _ => {
+                in_arg = true;
+                cur.push(c);
+                i += 1;
+            }
+        }
+    }
+    if in_arg {
+        args.push(cur);
+    }
+    args
+}
+
+/// The video file a player was opened with, read from its command line, when
+/// it can be trusted to be what is on screen now.
+///
+/// mpv titles its window with the file's embedded title tag when there is one
+/// (often just `S01E02-GROUP`), which names no show, so the window title alone
+/// cannot identify it. The command line still holds the real path. It is used
+/// only when exactly one absolute video path was given, and not when the window
+/// title shows a different file or episode: the player has moved on (playlist,
+/// autoload, a file dropped in) and the command line is stale.
+pub fn media_path_from_command_line(line: &str, window_title: Option<&str>) -> Option<String> {
+    let args = split_command_line(line);
+    let mut candidates = args.iter().skip(1).filter(|a| {
+        !a.starts_with('-')
+            && crate::engine::matcher::looks_like_path(a)
+            && crate::engine::matcher::extract_video_filename(a).as_deref() == Some(a.trim())
+    });
+    let path = candidates.next()?.clone();
+    if candidates.next().is_some() {
+        return None;
+    }
+    let basename = std::path::Path::new(&path).file_name()?.to_str()?.to_string();
+    if let Some(title) = window_title {
+        if let Some(shown) = crate::engine::matcher::extract_video_filename(title) {
+            if !shown.eq_ignore_ascii_case(&basename) {
+                return None;
+            }
+        }
+        let episode = |s: &str| {
+            crate::engine::parser::parse_filename(s, None)
+                .map(|p| p.episode_number)
+                .filter(|e| *e > 0)
+        };
+        if let (Some(a), Some(b)) = (episode(title), episode(&basename)) {
+            if a != b {
+                return None;
+            }
+        }
+    }
+    Some(path)
+}
+
 /// Enumerate process ids with `enum_fn`, which fills the buffer and returns the
 /// bytes written (or `None` on failure) the way `EnumProcesses` does. That API
 /// cannot say how many processes exist: a completely full buffer may have been
@@ -187,10 +329,14 @@ pub fn scan_active_players(config: &ScannerConfig) -> PlayerScan {
                 {
                     // SAFETY: get_process_window_title uses EnumWindows with a valid PID.
                     let window_title = unsafe { get_process_window_title(pid) };
+                    // SAFETY: handle is a valid process handle opened above.
+                    let media_path = unsafe { get_process_command_line(handle) }.and_then(|line| {
+                        media_path_from_command_line(&line, window_title.as_deref())
+                    });
 
                     results.push(ScanResult {
                         player_name: player.process_name.clone(),
-                        file_path: window_title.clone().or(Some(name)),
+                        file_path: media_path.or_else(|| window_title.clone()).or(Some(name)),
                         window_title,
                         detected_at_unix: unix_now(),
                     });

@@ -91,7 +91,7 @@ fn strip_path(file_path: &str) -> &str {
 /// Pull the video filename (up to and including its extension) out of a window
 /// title / path. mpv/VLC put "<filename>.mkv - mpv" in the title, so the
 /// substring ending at the last video extension is the filename we indexed.
-fn extract_video_filename(text: &str) -> Option<String> {
+pub(crate) fn extract_video_filename(text: &str) -> Option<String> {
     const EXTS: &[&str] = &["mkv", "mp4", "avi", "mov", "wmv", "flv", "webm", "m4v"];
     // Match on the original bytes, ASCII case-insensitively: offsets taken from
     // a lowercased copy drift wherever lowercasing changes a char's byte length
@@ -159,7 +159,10 @@ pub async fn recognize_file(
     //    not the absolute path, so match the mapped file by its basename. This is
     //    what lets a played S04E13 file resolve to the *Season 4* entry rather than
     //    falling through to a title match on the base-season entry.
-    let fname_source = window_title.unwrap_or(file_path);
+    // A real path (read from the player's command line) beats the window title,
+    // which may be an embedded title tag naming no show.
+    let is_path = looks_like_path(file_path);
+    let fname_source = if is_path { file_path } else { window_title.unwrap_or(file_path) };
     if let Some(fname) = extract_video_filename(fname_source) {
         if let Some(existing) = storage.get_file_index_by_filename(&fname).await? {
             if let Some(anime_id) = existing.anime_id {
@@ -171,7 +174,7 @@ pub async fn recognize_file(
     }
 
     // Parse the filename (use window title as-is, or strip directory from file path)
-    let parse_source = window_title.unwrap_or(strip_path(file_path));
+    let parse_source = if is_path { strip_path(file_path) } else { window_title.unwrap_or(file_path) };
     let parsed = match parse_filename(parse_source, None) {
         Some(p) => p,
         None => {
