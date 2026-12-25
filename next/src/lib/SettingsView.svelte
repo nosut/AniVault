@@ -1189,7 +1189,7 @@
           <div class="section-header">
             <h3>Backup & Restore</h3>
           </div>
-          <p class="hint">Create a timestamped backup of your current database.</p>
+          <p class="hint">Create a timestamped backup of your current database. The newest five are kept; older ones go to the Recycle Bin.</p>
           <div class="form-actions">
             <button class="action-btn outline" on:click={handleBackup} disabled={migrationBackingUp}>
               {migrationBackingUp ? 'Backing up…' : 'Backup Now'}
@@ -1224,7 +1224,7 @@
           <div class="section-header">
             <h3>Export & Import</h3>
           </div>
-          <p class="hint">Export your library to a JSON file, or import a file from a previous export.</p>
+          <p class="hint">Export your library and file mappings to a JSON file, or import a file from a previous export. Settings and sign-ins aren't included.</p>
           <div class="form-actions">
             <button class="action-btn outline" on:click={handleExport} disabled={migrationExporting}>
               {migrationExporting ? 'Exporting…' : 'Export to file…'}

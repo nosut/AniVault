@@ -5,7 +5,7 @@
   import { getPref, setPref } from './prefs';
   import { activateOnKey } from './a11y';
   import { onMount, onDestroy } from 'svelte';
-  import { cleanupApplied, offerRemovalCleanup, requestCleanup, requestRemonitor } from './dropCleanup';
+  import { cleanupApplied, offerRemovalCleanup, requestCleanup, requestRemonitor, REMOVAL_NOTE } from './dropCleanup';
   import { createEventDispatcher } from 'svelte';
   import {
     getCollection,
@@ -504,7 +504,7 @@
       <button class="ctx-item" role="menuitem" on:click={ctxCleanup}>
         <Eraser size={13} /> Clean up Sonarr and files…
       </button>
-      <button class="ctx-item danger" role="menuitem" on:click={ctxRemove}>
+      <button class="ctx-item danger" role="menuitem" title={REMOVAL_NOTE} on:click={ctxRemove}>
         <Trash2 size={13} /> Remove from library
       </button>
     </div>

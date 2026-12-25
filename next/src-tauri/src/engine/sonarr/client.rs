@@ -565,9 +565,14 @@ pub fn find_episode_from_anchor(episodes: &[SonarrEpisode], anchor: &SonarrEpiso
     if target == 1 {
         return Some(anchor.id);
     }
+    run_after_anchor(episodes, anchor)?.get(target as usize - 2).map(|e| e.id)
+}
+
+/// The regular episodes following `anchor`, in season order: the entry's
+/// episode 2 onwards, running on into any later entries in the series.
+fn run_after_anchor<'a>(episodes: &'a [SonarrEpisode], anchor: &SonarrEpisode) -> Option<Vec<&'a SonarrEpisode>> {
     let mut regular: Vec<&SonarrEpisode> = episodes.iter().filter(|e| e.season_number > 0).collect();
     regular.sort_by_key(|e| (e.season_number, e.episode_number));
-    // Index of the entry's episode 2 in `regular`.
     let second = if anchor.season_number > 0 {
         regular.iter().position(|e| e.id == anchor.id)? + 1
     } else {
@@ -575,7 +580,7 @@ pub fn find_episode_from_anchor(episodes: &[SonarrEpisode], anchor: &SonarrEpiso
         let a = anchor.absolute_episode_number?;
         regular.iter().position(|e| e.absolute_episode_number.is_some_and(|n| n > a))?
     };
-    regular.get(second + target as usize - 2).map(|e| e.id)
+    Some(regular.split_off(second))
 }
 
 /// Sonarr episode id for an AniList (absolute) episode number: prefer the
@@ -591,4 +596,15 @@ pub fn find_episode_id(episodes: &[SonarrEpisode], target: i32) -> Option<i64> {
                 .find(|e| e.season_number > 0 && e.episode_number == target)
         })
         .map(|e| e.id)
+}
+
+/// The number, within the entry that starts at `anchor`, of Sonarr episode
+/// `episode_id`: the inverse of [`find_episode_from_anchor`]. `None` for
+/// episodes before the entry and for specials outside its run.
+pub fn number_from_anchor(episodes: &[SonarrEpisode], anchor: &SonarrEpisode, episode_id: i64) -> Option<i32> {
+    if episode_id == anchor.id {
+        return Some(1);
+    }
+    let after = run_after_anchor(episodes, anchor)?.iter().position(|e| e.id == episode_id)?;
+    Some(after as i32 + 2)
 }

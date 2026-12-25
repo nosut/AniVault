@@ -11,7 +11,7 @@
   import { currentShow, playingEpisode } from './playback';
   import { getPref, setPref } from './prefs';
   import { onDestroy } from 'svelte';
-  import { cleanupApplied, offerRemovalCleanup, requestCleanup, requestRemonitor } from './dropCleanup';
+  import { cleanupApplied, offerRemovalCleanup, requestCleanup, requestRemonitor, REMOVAL_NOTE } from './dropCleanup';
   import SonarrRemap from './SonarrRemap.svelte';
   import SonarrAddDialog from './SonarrAddDialog.svelte';
   import { mappingSourceLabel, partitionMappingConflicts } from './fileMappingUi';
@@ -143,7 +143,7 @@
   function armDelete() {
     confirmingDelete = true;
     if (confirmDeleteTimer) clearTimeout(confirmDeleteTimer);
-    confirmDeleteTimer = setTimeout(() => { confirmingDelete = false; }, 4000);
+    confirmDeleteTimer = setTimeout(() => { confirmingDelete = false; }, 8000);
   }
 
   function cancelDelete() {
@@ -566,6 +566,7 @@
     </button>
     {#if confirmingDelete}
       <div class="delete-confirm-group">
+        <span class="delete-note">{REMOVAL_NOTE}</span>
         <button class="delete-btn" type="button" on:click={handleDelete} disabled={deleting} aria-label="Confirm delete from library">
           {deleting ? 'Deleting…' : 'Confirm delete?'}
         </button>
@@ -1073,6 +1074,12 @@
     display: inline-flex;
     align-items: center;
     gap: 0.35rem;
+  }
+
+  .delete-note {
+    max-width: 20rem;
+    font-size: 0.78rem;
+    color: var(--color-muted);
   }
 
   .delete-confirm-group {

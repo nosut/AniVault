@@ -17,12 +17,8 @@ describe('Sonarr import tag selector', () => {
     ]);
   });
 
-  it('with nothing saved, checks the default tags that exist in this Sonarr', () => {
-    const rows = wantedTagRows([{ id: 3, label: 'Mine', series_count: 12 }, { id: 2, label: 'anime', series_count: 1 }], null);
-    expect(rows.map((r) => [r.label, r.checked, r.missing])).toEqual([
-      ['Mine', true, false],
-      ['anime', false, false],
-    ]);
+  it('with nothing saved, checks nothing: every series is imported', () => {
+    expect(wantedTagRows(sonarrTags, null).some((r) => r.checked)).toBe(false);
   });
 
   it('keeps a saved tag that Sonarr no longer has, flagged so it can be unchecked', () => {

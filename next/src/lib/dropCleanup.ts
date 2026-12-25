@@ -192,6 +192,9 @@ export function requestsFor(settings: CleanupSettings, changes: StatusChange[]):
   return [...requests.values()];
 }
 
+/// Removing a show never touches the user's AniList list.
+export const REMOVAL_NOTE = 'Removed from AniVault only. Shows on your AniList list come back with the next import.';
+
 /// Prompts waiting to be shown; App.svelte renders the first and shifts it
 /// off when it closes.
 export const cleanupQueue = writable<CleanupRequest[]>([]);

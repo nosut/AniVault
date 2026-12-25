@@ -300,6 +300,7 @@ describe('LibraryView selection', () => {
     const button = (label: string) =>
       [...document.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim().startsWith(label))!;
     await click(button('Delete'));
+    expect(document.querySelector('.batch-bar')!.textContent).toContain('AniList');
     await click(button('Confirm delete'));
 
     const titles = [...document.querySelectorAll('tr.data-row .title-text')].map((n) => n.textContent?.trim());
@@ -347,5 +348,25 @@ describe('LibraryView grid', () => {
     box.click();
     await settle();
     component.$destroy();
+  });
+});
+
+describe('LibraryView completed shows', () => {
+  let component: { $destroy: () => void } | undefined;
+  afterEach(() => component?.$destroy());
+
+  it('moves a show back to Watching when its progress is lowered', async () => {
+    document.body.innerHTML = '<div id="app"></div>';
+    resetPrefs();
+    setPref('anivault-library-filter', 'completed');
+    vi.mocked(searchLibrary).mockResolvedValue([
+      { ...entry(1, 'Finished', 'FINISHED'), status: 'completed', watched_episodes: 12, episode_count: 12 },
+      { ...entry(2, 'Counted Past The End', 'FINISHED'), status: 'completed', watched_episodes: 13, episode_count: 12 },
+    ] as never);
+    component = createClassComponent({ component: LibraryView, target: document.getElementById('app')! });
+    await settle();
+    for (const b of document.querySelectorAll<HTMLButtonElement>('tr.data-row [aria-label="Decrease"]')) b.click();
+    await settle();
+    expect([...document.querySelectorAll('tr.data-row .title-text')].map((n) => n.textContent?.trim())).toEqual(['Counted Past The End']);
   });
 });

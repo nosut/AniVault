@@ -1,7 +1,7 @@
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
   import { deleteAnimeFiles, getStatusChangePreview, removeFromSonarr, setSonarrMonitored } from './api';
-  import { cleanupItems, filesAlsoDeleted, loadCleanupSettings, sharedWarnings, STATUS_LABELS, type CleanupItem, type CleanupRequest, type SonarrAction } from './dropCleanup';
+  import { cleanupItems, filesAlsoDeleted, loadCleanupSettings, REMOVAL_NOTE, sharedWarnings, STATUS_LABELS, type CleanupItem, type CleanupRequest, type SonarrAction } from './dropCleanup';
   import { formatBytes } from './fileSize';
   import PromptDialog from './PromptDialog.svelte';
   import ErrorNotice from './ErrorNotice.svelte';
@@ -165,6 +165,9 @@
         <button class="primary" on:click={() => finish(false)}>Close</button>
       </div>
     {:else}
+      {#if removing}
+        <p class="hint">{REMOVAL_NOTE}</p>
+      {/if}
       {#if manual}
         <p class="hint">{named.length === 1 ? 'The show stays' : 'The shows stay'} in your library with {named.length === 1 ? 'its' : 'their'} progress, score and history.</p>
       {/if}

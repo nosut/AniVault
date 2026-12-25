@@ -984,9 +984,15 @@ pub async fn update_list_entry_inner(
     let old_entry = state.storage.get_list_entry(anime_id).await?;
     let old_progress = old_entry.as_ref().map(|e| e.watched_episodes).unwrap_or(0);
     let old_status = old_entry.map(|e| e.status);
+    // Taking episodes back off a completed show means it isn't finished. If
+    // the count is still full, auto_complete_if_capped below completes it again.
+    let reopened = status.is_none()
+        && old_status.as_deref() == Some("completed")
+        && watched_episodes.is_some_and(|p| p < old_progress);
+    let new_status = if reopened { Some("watching") } else { status.as_deref() };
     state
         .storage
-        .update_list_entry_partial(anime_id, status.as_deref(), watched_episodes, score)
+        .update_list_entry_partial(anime_id, new_status, watched_episodes, score)
         .await?;
     // A manual +1 is a watch like any other: record it so Continue Watching,
     // Ready to Watch and History see it, the same as mark_episode_watched does.
@@ -2148,6 +2154,8 @@ pub async fn get_calendar_inner(state: &EngineState) -> anyhow::Result<Vec<Calen
     // primary; Sonarr only fills shows AniList returned nothing for.
     let mut result: Vec<CalendarEntry> = Vec::new();
     let mut anilist_covered: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    // Whether AniList is worth asking where an entry starts in its series.
+    let mut ask_anilist = true;
     // Guards against the same episode appearing twice across sources.
     let mut seen: std::collections::HashSet<(i64, i32)> = std::collections::HashSet::new();
 
@@ -2189,6 +2197,7 @@ pub async fn get_calendar_inner(state: &EngineState) -> anyhow::Result<Vec<Calen
                 }
                 Err(e) => {
                     source_failed = true;
+                    ask_anilist = false;
                     tracing::warn!("AniList calendar failed: {}, relying on Sonarr", e);
                     failures.push(format!("AniList: {e}"));
                 }
@@ -2215,6 +2224,7 @@ pub async fn get_calendar_inner(state: &EngineState) -> anyhow::Result<Vec<Calen
             match client.fetch_calendar(&today, &future).await {
                 Ok(entries) => {
                     let mut filled = 0i64;
+                    let mut starts = std::collections::HashMap::new();
                     for e in entries {
                         let anime_id = match e.series_id {
                             Some(sid) => state
@@ -2235,8 +2245,13 @@ pub async fn get_calendar_inner(state: &EngineState) -> anyhow::Result<Vec<Calen
                         {
                             continue;
                         }
-                        let episode = e.episode_number.unwrap_or(0);
-                        if !seen.insert((anime_id, episode)) {
+                        let Some((anime_id, next_episode)) =
+                            place_sonarr_airing(state, &client, anime_id, &e, &mut starts, &mut ask_anilist).await?
+                        else {
+                            continue;
+                        };
+                        // Placing can move the episode on to the next entry.
+                        if !calendar_id_set.contains(&anime_id) || anilist_covered.contains(&anime_id) {
                             continue;
                         }
 
@@ -2244,6 +2259,16 @@ pub async fn get_calendar_inner(state: &EngineState) -> anyhow::Result<Vec<Calen
                             .air_date_utc
                             .as_deref()
                             .and_then(crate::engine::sonarr::import::parse_sonarr_date);
+                        // Without a number, one airing per show and time.
+                        let duplicate = match next_episode {
+                            Some(ep) => !seen.insert((anime_id, ep)),
+                            None => result
+                                .iter()
+                                .any(|r| r.anime_id == anime_id && r.next_episode.is_none() && r.airing_at == air_ts),
+                        };
+                        if duplicate {
+                            continue;
+                        }
                         result.push(CalendarEntry {
                             anime_id,
                             title: e
@@ -2255,7 +2280,7 @@ pub async fn get_calendar_inner(state: &EngineState) -> anyhow::Result<Vec<Calen
                             image_url: None,
                             episode_count: None,
                             progress: None,
-                            next_episode: e.episode_number,
+                            next_episode,
                             airing_at: air_ts,
                             time_until_airing: air_ts.map(|air| (air - now).max(0)),
                             has_file: false,
@@ -2319,6 +2344,87 @@ pub async fn get_calendar_inner(state: &EngineState) -> anyhow::Result<Vec<Calen
     attach_local_status(state, &mut result).await;
 
     Ok(result)
+}
+
+/// A Sonarr series' episodes, and when the entry mapped to it first aired.
+type SeriesStart = (
+    Vec<crate::engine::sonarr::client::SonarrEpisode>,
+    Option<crate::engine::sonarr::client::FirstAiring>,
+);
+
+/// Which entry a Sonarr calendar episode belongs to, and its number there.
+/// Sonarr numbers episodes within its season while the library numbers them
+/// within the AniList entry, and one series can hold several entries. The
+/// number is `None` when it can't be told: no number beats a wrong one, which
+/// would mark the wrong episode watched or missing. The whole result is `None`
+/// for specials and for episodes from before the entry.
+///
+/// `starts` caches what was looked up per series; `ask_anilist` is cleared
+/// once AniList fails, so a long list can't wait on it again and again.
+async fn place_sonarr_airing(
+    state: &EngineState,
+    client: &SonarrClient,
+    anime_id: i64,
+    airing: &crate::engine::sonarr::client::SonarrCalendarEntry,
+    starts: &mut std::collections::HashMap<i64, SeriesStart>,
+    ask_anilist: &mut bool,
+) -> anyhow::Result<Option<(i64, Option<i32>)>> {
+    use crate::engine::sonarr::client::{anchor_episode, number_from_anchor};
+    let count = state.storage.fetch_series_part(anime_id).await?.and_then(|p| p.episode_count).filter(|c| *c > 0);
+    let season = airing.season_number.unwrap_or(1);
+    let plain = airing.episode_number.filter(|n| season == 1 && *n > 0);
+    if let (Some(n), Some(count)) = (plain, count) {
+        if n <= count {
+            return Ok(Some((anime_id, plain)));
+        }
+    }
+
+    let (Some(series_id), Some(episode_id)) = (airing.series_id, airing.id) else {
+        return Ok((season > 0).then_some((anime_id, None)));
+    };
+    if let std::collections::hash_map::Entry::Vacant(slot) = starts.entry(series_id) {
+        let episodes = client.list_episodes(series_id).await.unwrap_or_else(|e| {
+            tracing::warn!("Sonarr episodes for series {series_id} failed: {e}");
+            Vec::new()
+        });
+        let mut first = None;
+        if *ask_anilist && !episodes.is_empty() {
+            let limit = std::time::Duration::from_secs(8);
+            match tokio::time::timeout(limit, first_airing(state, anime_id)).await {
+                Ok(Ok(f)) => first = f,
+                Ok(Err(e)) => {
+                    *ask_anilist = false;
+                    tracing::warn!("AniList air date for {anime_id} failed: {e}");
+                }
+                Err(_) => {
+                    *ask_anilist = false;
+                    tracing::warn!("AniList air date for {anime_id} timed out");
+                }
+            }
+        }
+        slot.insert((episodes, first));
+    }
+    let (episodes, first) = &starts[&series_id];
+
+    let number = match first.and_then(|f| anchor_episode(episodes, f)) {
+        Some(anchor) => match number_from_anchor(episodes, anchor, episode_id) {
+            Some(n) => Some(n),
+            None => return Ok(None),
+        },
+        None if season == 0 => return Ok(None),
+        None => plain,
+    };
+    let Some(number) = number else {
+        return Ok(Some((anime_id, None)));
+    };
+    if count.is_some_and(|c| number > c) {
+        let next = library_scanner::place_overflow(&state.storage, anime_id, number).await?;
+        return Ok(Some(match next {
+            Some((id, n)) => (id, Some(n)),
+            None => (anime_id, None),
+        }));
+    }
+    Ok(Some((anime_id, Some(number))))
 }
 
 /// The calendar of last resort: the local watching list, without airing data.

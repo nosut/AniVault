@@ -12,7 +12,7 @@
   import { getPref, setPref } from './prefs';
   import { activateOnKey } from './a11y';
   import { onMount, onDestroy } from 'svelte';
-  import { cleanupApplied, offerRemovalCleanup, requestCleanup, requestRemonitor } from './dropCleanup';
+  import { cleanupApplied, offerRemovalCleanup, requestCleanup, requestRemonitor, REMOVAL_NOTE } from './dropCleanup';
   import { createEventDispatcher } from 'svelte';
   import { searchLibrary, updateListEntry, deleteAnime, getUnmonitoredAnimeIds, getEpisodeFiles, getEpisodeFilesBulk, scanLibraryFolders, getLibraryStats, getCalendar, type LibraryEntry, type FileIndexEntry, type LibraryStats, type EngineEvent, type CalendarEntry } from './api';
   import {
@@ -423,8 +423,12 @@
     progressUpdating.add(entry.anime_id);
     try {
       await updateListEntry(entry.anime_id, { watched_episodes: newEp });
+      // A completed show that is no longer at its full count goes back to
+      // Watching (mirrors the backend).
+      const full = !!entry.episode_count && newEp >= entry.episode_count;
+      if (entry.status === 'completed' && newEp < entry.watched_episodes && !full) entry.status = 'watching';
       entry.watched_episodes = newEp;
-      entries = [...entries];
+      commitEntries();
     } catch (e) {
       actionError = { ...explainError(`Progress for "${entry.title}" couldn't be saved.`, e), retry: () => handleDecrement(entry) };
     } finally {
@@ -531,7 +535,7 @@
   function armBatchDelete() {
     confirmingDelete = true;
     if (confirmDeleteTimer) clearTimeout(confirmDeleteTimer);
-    confirmDeleteTimer = setTimeout(() => { confirmingDelete = false; }, 4000);
+    confirmDeleteTimer = setTimeout(() => { confirmingDelete = false; }, 8000);
   }
 
   function cancelBatchDelete() {
@@ -1280,6 +1284,7 @@
       <button class="action-btn" on:click={batchCleanup} title="Unmonitor in Sonarr and delete files, keeping the shows">Clean up</button>
       <button class="action-btn" on:click={batchRemonitor} title="Monitor in Sonarr again and search for episodes">Monitor</button>
       {#if confirmingDelete}
+        <span class="batch-count">{REMOVAL_NOTE}</span>
         <button class="action-btn danger" on:click={confirmBatchDelete}>Confirm delete {selectedIds.size}</button>
         <button class="action-btn" on:click={cancelBatchDelete}>Cancel</button>
       {:else}
@@ -1314,7 +1319,7 @@
       <button class="ctx-item" role="menuitem" on:click={ctxRescan}><RotateCw size={13} /> Rescan episodes</button>
       <button class="ctx-item" role="menuitem" on:click={ctxRemonitor}><Radar size={13} /> Monitor and search in Sonarr…</button>
       <button class="ctx-item" role="menuitem" on:click={ctxCleanup}><Eraser size={13} /> Clean up Sonarr and files…</button>
-      <button class="ctx-item danger" role="menuitem" on:click={ctxDelete}><Trash2 size={13} /> Delete from library</button>
+      <button class="ctx-item danger" role="menuitem" title={REMOVAL_NOTE} on:click={ctxDelete}><Trash2 size={13} /> Delete from library</button>
     </div>
   {/if}
 </div>

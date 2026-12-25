@@ -1,8 +1,5 @@
 import type { SonarrTagOption } from './api';
 
-/** The tag labels the Sonarr import uses when `sonarr.wanted_tags` is unset (mirrors `WANTED_TAGS` in `sonarr/import.rs`). */
-export const DEFAULT_SONARR_WANTED_TAGS = ['1 - nosut', 'mine'];
-
 export interface WantedTagRow {
   label: string;
   /** Series carrying the tag; `null` for a saved tag Sonarr no longer has. */
@@ -17,11 +14,11 @@ const norm = (label: string) => label.trim().toLowerCase();
 /**
  * One row per Sonarr tag, checked when it is in the saved `sonarr.wanted_tags`
  * (matched like the import does: trimmed, case-insensitive). `saved === null`
- * means the setting is unset, so the default tags are checked where they exist.
+ * means the setting is unset, so nothing is checked and every series is imported.
  * Saved tags Sonarr no longer has are appended, checked and flagged `missing`.
  */
 export function wantedTagRows(tags: SonarrTagOption[], saved: string[] | null): WantedTagRow[] {
-  const wanted = new Set((saved ?? DEFAULT_SONARR_WANTED_TAGS).map(norm));
+  const wanted = new Set((saved ?? []).map(norm));
   const rows: WantedTagRow[] = tags.map((t) => ({
     label: t.label,
     seriesCount: t.series_count,

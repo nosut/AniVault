@@ -30,6 +30,7 @@ vi.mock('./api', () => ({
     cal(2, 'One Piece', 1142, NOW - 11 * H, false),    // aired today, missing
     cal(4, 'Kaiju No. 8', 4, NOW + 2 * H, false),      // airs later today
     cal(3, 'Sakamoto Days', 29, NOW - 4 * D, false),   // aired days ago, missing
+    { ...cal(7, 'Unnumbered', 0, NOW - 5 * D, false), next_episode: null },
     { ...cal(6, 'Seen Elsewhere', 9, NOW - 5 * D, false), watched: true },
     cal(5, 'Other Show', 7, NOW + 3 * D, false),       // future, different day
   ]),
@@ -81,6 +82,7 @@ describe('DashboardView home layout', () => {
     await settle();
     expect(sectionText('missing-downloads')).toContain('One Piece');
     expect(sectionText('missing-downloads')).not.toContain('Seen Elsewhere');
+    expect(sectionText('missing-downloads')).not.toContain('Unnumbered');
   });
 
   it('lists Watching/Planning shows that are not in Sonarr, and Ignore removes one', async () => {

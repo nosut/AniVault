@@ -76,3 +76,15 @@ describe('deleting a Sonarr series that other shows use', () => {
     expect(apply().disabled).toBe(false);
   });
 });
+
+it('says a removed show stays on AniList', async () => {
+  document.body.innerHTML = '<div id="app"></div>';
+  vi.mocked(getStatusChangePreview).mockResolvedValue(preview([]));
+  createClassComponent({
+    component: DropCleanupDialog,
+    target: document.getElementById('app')!,
+    props: { request: { kind: 'remove', status: 'removed', shows: [{ animeId: 2, title: 'Season 2' }], settle: () => {} } },
+  });
+  await settle();
+  expect(document.body.textContent).toContain('AniList');
+});

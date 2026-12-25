@@ -1690,6 +1690,41 @@ impl Storage {
             .await?
             .rows_affected() as usize;
         }
+        for f in &export.file_mappings {
+            // Same-file case variant (Windows): re-key it, as upsert_file_mappings does.
+            sqlx::query(
+                "UPDATE file_index SET file_path = ?1
+                 WHERE file_path = ?1 COLLATE NOCASE AND file_path <> ?1",
+            )
+            .bind(&f.file_path)
+            .execute(&mut *tx)
+            .await?;
+            // Fill in unmapped files, and let choices made by hand replace
+            // automatic matches. Choices already made here stay.
+            sqlx::query(
+                "INSERT INTO file_index (file_path, anime_id, episode, confidence, mapping_source, indexed_at, ignored)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(file_path) DO UPDATE SET
+                   anime_id = excluded.anime_id,
+                   episode = excluded.episode,
+                   confidence = excluded.confidence,
+                   mapping_source = excluded.mapping_source,
+                   ignored = excluded.ignored
+                 WHERE file_index.ignored = 0
+                   AND (file_index.anime_id IS NULL
+                        OR (file_index.mapping_source <> 'manual'
+                            AND (excluded.mapping_source = 'manual' OR excluded.ignored = 1)))",
+            )
+            .bind(&f.file_path)
+            .bind(f.anime_id)
+            .bind(f.episode)
+            .bind(f.confidence)
+            .bind(f.mapping_source.as_db())
+            .bind(f.indexed_at)
+            .bind(f.ignored)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         Ok(report)
     }
@@ -2466,6 +2501,14 @@ impl Storage {
         Ok(row.get::<i64, _>(0))
     }
 
+    /// The Sonarr series the user mapped (or marked as not mapped) by hand.
+    pub async fn manually_mapped_sonarr_ids(&self) -> anyhow::Result<std::collections::HashSet<i64>> {
+        let ids = sqlx::query_scalar("SELECT sonarr_id FROM sonarr_mapping WHERE user_confirmed = 1")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(ids.into_iter().collect())
+    }
+
     /// Remove Sonarr series that are no longer wanted (e.g. lost their tag).
     /// Passing an empty slice clears them all. Mappings cascade on delete.
     pub async fn prune_sonarr_series_except(&self, keep_ids: &[i64]) -> anyhow::Result<()> {
@@ -3075,6 +3118,17 @@ impl Storage {
                 last_watched_at: r.get("last_watched_at"),
             })
             .collect())
+    }
+
+    /// Every mapped or ignored file; unmatched ones are found again by a scan.
+    pub async fn export_file_mappings(&self) -> anyhow::Result<Vec<FileIndexRow>> {
+        let rows = sqlx::query(
+            "SELECT file_path, anime_id, episode, confidence, mapping_source, indexed_at, ignored
+             FROM file_index WHERE anime_id IS NOT NULL OR ignored = 1 ORDER BY file_path",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(file_index_row).collect())
     }
 
     pub async fn export_all_watch_history(

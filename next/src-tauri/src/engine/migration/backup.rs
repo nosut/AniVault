@@ -2,13 +2,22 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::engine::storage::Storage;
+use crate::engine::storage::{FileIndexRow, Storage};
 
 // ── Backup / Restore ─────────────────────────────────────────────────────────
 
 /// Snapshot the current database to a timestamped backup file.
 /// Returns the backup file path.
 pub async fn backup_database(storage: &Storage) -> anyhow::Result<String> {
+    backup_database_with(storage, |p| trash::delete(p).map_err(|e| e.to_string())).await
+}
+
+/// [`backup_database`], with `discard` disposing of the backups beyond the
+/// newest [`KEEP_BACKUPS`].
+async fn backup_database_with(
+    storage: &Storage,
+    discard: impl Fn(&std::path::Path) -> Result<(), String> + Send + 'static,
+) -> anyhow::Result<String> {
     let db_path = storage.database_path().to_owned();
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -21,7 +30,47 @@ pub async fn backup_database(storage: &Storage) -> anyhow::Result<String> {
     // produce a torn file the way copying a live WAL database can.
     storage.vacuum_into(&backup_path).await?;
 
+    // The new backup is safely written; failing to tidy up old ones only
+    // leaves extra files behind.
+    let tidied = tokio::task::spawn_blocking(move || {
+        for old in backups_beyond(&db_path, KEEP_BACKUPS) {
+            if let Err(e) = discard(&old) {
+                tracing::warn!("old backup {} couldn't be moved to the Recycle Bin: {e}", old.display());
+            }
+        }
+    })
+    .await;
+    if let Err(e) = tidied {
+        tracing::warn!("tidying old backups failed: {e}");
+    }
+
     Ok(backup_path)
+}
+
+/// How many backups to keep; older ones go to the Recycle Bin.
+const KEEP_BACKUPS: usize = 5;
+
+/// The backups of `db_path` older than the newest `keep`. Only names
+/// `backup_database` writes count, so a copy the user named is left alone, and
+/// so are the `.pre-restore.` safety copies.
+fn backups_beyond(db_path: &str, keep: usize) -> Vec<std::path::PathBuf> {
+    let db = std::path::Path::new(db_path);
+    let (Some(dir), Some(name)) = (db.parent(), db.file_name().and_then(|n| n.to_str())) else {
+        return Vec::new();
+    };
+    let Ok(files) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let prefix = format!("{name}.backup.");
+    let mut backups: Vec<(u64, std::path::PathBuf)> = files
+        .flatten()
+        .filter_map(|f| {
+            let taken_at = f.file_name().to_str()?.strip_prefix(&prefix)?.parse().ok()?;
+            Some((taken_at, f.path()))
+        })
+        .collect();
+    backups.sort_by_key(|(taken_at, _)| std::cmp::Reverse(*taken_at));
+    backups.into_iter().skip(keep).map(|(_, path)| path).collect()
 }
 
 /// Restore the database from a backup file.
@@ -112,6 +161,9 @@ pub struct DatabaseExport {
     pub anime: Vec<AnimeExport>,
     pub list_entries: Vec<ListEntryExport>,
     pub watch_history: Vec<WatchHistoryExport>,
+    /// Absent from exports made before 1.0.46.
+    #[serde(default)]
+    pub file_mappings: Vec<FileIndexRow>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -149,7 +201,8 @@ pub struct WatchHistoryExport {
     pub source: String,
 }
 
-/// Export all database contents as JSON string.
+/// Export the library as a JSON string. Settings stay out: they hold the
+/// AniList and Sonarr logins.
 pub async fn export_database(storage: &Storage) -> anyhow::Result<String> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -159,6 +212,7 @@ pub async fn export_database(storage: &Storage) -> anyhow::Result<String> {
     let anime = storage.export_all_anime().await?;
     let list_entries = storage.export_all_list_entries().await?;
     let watch_history = storage.export_all_watch_history().await?;
+    let file_mappings = storage.export_file_mappings().await?;
 
     let export = DatabaseExport {
         exported_at: now,
@@ -166,6 +220,7 @@ pub async fn export_database(storage: &Storage) -> anyhow::Result<String> {
         anime,
         list_entries,
         watch_history,
+        file_mappings,
     };
 
     Ok(serde_json::to_string_pretty(&export)?)
@@ -203,7 +258,7 @@ pub async fn import_database(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::storage::Tests;
+    use crate::engine::storage::{MappingSource, Tests};
 
     #[tokio::test]
     async fn export_empty_database() {
@@ -387,5 +442,88 @@ mod tests {
         let storage = Tests::new_in_memory().await;
         assert!(import_database(&storage, &serde_json::to_string(&export).unwrap()).await.is_err());
         assert!(storage.fetch_anime(1).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_backup_discards_all_but_the_newest_five() {
+        let dir = std::env::temp_dir().join(format!(
+            "anivault-test-backups-{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("anivault.db");
+        let storage = Storage::connect(&format!("sqlite:{}", db.to_str().unwrap())).await.unwrap();
+        storage.migrate().await.unwrap();
+        // 9 is older than 10 by number, though not by name.
+        for name in ["backup.9", "backup.10", "backup.11", "backup.12", "backup.13", "backup.14", "backup.mine", "pre-restore.1"] {
+            std::fs::write(dir.join(format!("anivault.db.{name}")), b"x").unwrap();
+        }
+        let discarded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = discarded.clone();
+        let made = backup_database_with(&storage, move |p| {
+            log.lock().unwrap().push(p.file_name().unwrap().to_string_lossy().to_string());
+            Err("a backup that can't be discarded doesn't fail the new one".into())
+        })
+        .await
+        .unwrap();
+        assert!(std::path::Path::new(&made).exists());
+        let mut names = discarded.lock().unwrap().clone();
+        names.sort();
+        assert_eq!(names, ["anivault.db.backup.10", "anivault.db.backup.9"]);
+        storage.close().await;
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    async fn with_file(path: &str, anime_id: i64, episode: i32, source: MappingSource) -> Storage {
+        let storage = Tests::new_in_memory().await;
+        for id in [1, 2] {
+            storage.upsert_anime(id, r#"{"romaji":"Test"}"#, 12, None, 1000).await.unwrap();
+        }
+        storage.upsert_file_index(path, Some(anime_id), episode, 100, source, 1).await.unwrap();
+        storage
+    }
+
+    async fn mapping(storage: &Storage, path: &str) -> Option<(Option<i64>, Option<i32>, bool)> {
+        storage.get_file_index(path).await.unwrap().map(|r| (r.anime_id, r.episode, r.ignored))
+    }
+
+    #[tokio::test]
+    async fn file_mappings_and_ignored_files_survive_an_export() {
+        let source = with_file("D:/a.mkv", 1, 3, MappingSource::Manual).await;
+        source.upsert_file_index("D:/b.mkv", None, 0, 0, MappingSource::Automatic, 1).await.unwrap();
+        source.set_file_index_ignored("D:/b.mkv", true).await.unwrap();
+        let json = export_database(&source).await.unwrap();
+        let storage = Tests::new_in_memory().await;
+        import_database(&storage, &json).await.unwrap();
+        assert_eq!(mapping(&storage, "D:/a.mkv").await, Some((Some(1), Some(3), false)));
+        assert!(mapping(&storage, "D:/b.mkv").await.unwrap().2);
+    }
+
+    #[tokio::test]
+    async fn an_import_replaces_guesses_with_hand_made_mappings_only() {
+        let manual = export_database(&with_file("D:/a.mkv", 1, 3, MappingSource::Manual).await).await.unwrap();
+        let guess = export_database(&with_file("D:/a.mkv", 1, 3, MappingSource::Automatic).await).await.unwrap();
+        let theirs = Some((Some(1), Some(3), false));
+        let ours = Some((Some(2), Some(5), false));
+
+        let storage = with_file("d:/A.mkv", 2, 5, MappingSource::Automatic).await;
+        import_database(&storage, &guess).await.unwrap();
+        assert_eq!(mapping(&storage, "D:/a.mkv").await, ours);
+        import_database(&storage, &manual).await.unwrap();
+        assert_eq!(mapping(&storage, "D:/a.mkv").await, theirs);
+
+        let storage = with_file("D:/a.mkv", 2, 5, MappingSource::Manual).await;
+        import_database(&storage, &manual).await.unwrap();
+        assert_eq!(mapping(&storage, "D:/a.mkv").await, ours);
+    }
+
+    #[tokio::test]
+    async fn an_export_from_before_file_mappings_still_imports() {
+        let json = export_database(&storage_with_progress(3, 2000).await).await.unwrap();
+        let mut old: serde_json::Value = serde_json::from_str(&json).unwrap();
+        old.as_object_mut().unwrap().remove("file_mappings");
+        let storage = Tests::new_in_memory().await;
+        import_database(&storage, &old.to_string()).await.unwrap();
+        assert!(storage.fetch_anime(1).await.unwrap().is_some());
     }
 }

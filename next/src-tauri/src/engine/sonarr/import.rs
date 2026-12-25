@@ -58,21 +58,16 @@ fn pick_poster_url(raw: &SonarrSeriesRaw) -> Option<String> {
         .and_then(|img| img.remote_url.clone())
 }
 
-/// Default tag labels that mark a series as "one I care about". Overridable via
-/// the `sonarr.wanted_tags` setting (a JSON array of tag labels).
-const WANTED_TAGS: &[&str] = &["1 - nosut", "mine"];
-
 /// Tag labels used to filter the Sonarr import: the `sonarr.wanted_tags`
-/// setting when present, else the built-in default.
+/// setting (a JSON array of labels). Unset or empty imports every series.
 async fn wanted_tag_labels(storage: &Storage) -> anyhow::Result<Vec<String>> {
-    // A failed read must not quietly swap in a different filter.
-    if let Some(raw) = storage.get_setting("sonarr.wanted_tags").await? {
-        match serde_json::from_str::<Vec<String>>(&raw) {
-            Ok(labels) => return Ok(labels),
-            Err(e) => tracing::warn!("sonarr.wanted_tags is not a list of labels ({e}); using the defaults"),
-        }
+    match storage.get_setting("sonarr.wanted_tags").await? {
+        // Importing without the filter would let in everything it leaves out.
+        Some(raw) => serde_json::from_str(&raw).map_err(|e| {
+            anyhow::anyhow!("The saved Sonarr tag filter couldn't be read, so the import was stopped. Choose the tags again in Settings. ({e})")
+        }),
+        None => Ok(Vec::new()),
     }
-    Ok(WANTED_TAGS.iter().map(|s| s.to_string()).collect())
 }
 
 /// The Sonarr tag ids the wanted labels resolve to. With a filter set, a
@@ -236,8 +231,15 @@ pub async fn import_sonarr_series(
         }
     }
 
-    // Drop any previously-imported series that are no longer tag-eligible.
-    let keep_ids: Vec<i64> = raw_series.iter().map(|s| s.id).collect();
+    // Drop previously-imported series that are gone from Sonarr or no longer
+    // tag-eligible. Deleting a series deletes its mapping, so one the user
+    // mapped by hand stays for as long as Sonarr has it.
+    let by_hand = storage.manually_mapped_sonarr_ids().await?;
+    let keep_ids: Vec<i64> = raw_series
+        .iter()
+        .map(|s| s.id)
+        .chain(all_series.iter().map(|s| s.id).filter(|id| by_hand.contains(id)))
+        .collect();
     storage.prune_sonarr_series_except(&keep_ids).await?;
 
     Ok(ImportReport {

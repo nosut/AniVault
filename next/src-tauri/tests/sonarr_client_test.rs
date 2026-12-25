@@ -334,3 +334,15 @@ fn unnumbered_specials_never_anchor() {
     let eps = vec![aired(1, 0, 1, None, "2024-01-06"), aired(2, 1, 1, Some(1), "2024-01-13")];
     assert!(anchor_episode(&eps, FirstAiring::At(unix("2024-01-06T15:30:00Z"))).is_none());
 }
+
+#[test]
+fn an_airing_is_numbered_from_where_its_entry_starts() {
+    use anivault_core::engine::sonarr::client::number_from_anchor;
+    let eps = chitose();
+    let second = anchor_episode(&eps, FirstAiring::At(unix("2026-10-13T15:30:00Z"))).unwrap();
+    assert_eq!(number_from_anchor(&eps, second, 1014), Some(1));
+    assert_eq!(number_from_anchor(&eps, second, 1016), Some(3));
+    // The first cour's finale and the recap special belong to neither.
+    assert_eq!(number_from_anchor(&eps, second, 1013), None);
+    assert_eq!(number_from_anchor(&eps, second, 9015), None);
+}

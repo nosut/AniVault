@@ -192,3 +192,30 @@ async fn episode_files_in_bulk_are_keyed_by_anime() {
     assert_eq!(files[&2].len(), 1);
     assert!(!files.contains_key(&3));
 }
+
+async fn completed_show(watched: i32) -> anivault_core::engine::runtime::EngineState {
+    let state = fresh_test_state().await;
+    state.storage.upsert_anime(1, r#"{"romaji":"Test"}"#, 12, None, 0).await.unwrap();
+    state.storage.upsert_list_entry_full(1, "completed", watched, None, "", 0, 0).await.unwrap();
+    state
+}
+
+async fn status_after(state: &anivault_core::engine::runtime::EngineState, status: Option<&str>, progress: i32) -> String {
+    anivault_core::commands::update_list_entry_inner(1, status.map(Into::into), Some(progress), None, state)
+        .await
+        .unwrap();
+    state.storage.get_list_entry(1).await.unwrap().unwrap().status
+}
+
+#[tokio::test]
+async fn lowering_a_completed_shows_progress_moves_it_back_to_watching() {
+    assert_eq!(status_after(&completed_show(12).await, None, 11).await, "watching");
+}
+
+#[tokio::test]
+async fn a_completed_show_stays_completed_otherwise() {
+    // Still at the full count, raised, or told its status outright.
+    assert_eq!(status_after(&completed_show(13).await, None, 12).await, "completed");
+    assert_eq!(status_after(&completed_show(5).await, None, 6).await, "completed");
+    assert_eq!(status_after(&completed_show(12).await, Some("completed"), 3).await, "completed");
+}

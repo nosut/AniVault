@@ -175,7 +175,8 @@
     .sort((a, b) => (a.airing_at ?? 0) - (b.airing_at ?? 0))[0] ?? null;
 
   $: missingEntries = calendarEntries
-    .filter(e => e.airing_at != null && e.airing_at <= now && !e.has_file && !e.watched)
+    // Without a number there's no telling whether the episode is downloaded.
+    .filter(e => e.airing_at != null && e.airing_at <= now && !e.has_file && !e.watched && e.next_episode != null)
     .sort((a, b) => (a.airing_at ?? 0) - (b.airing_at ?? 0))
     .slice(0, 8);
 
@@ -268,7 +269,7 @@
       </p>
     {:else}
       <div class="today-list">
-        {#each todayEntries as entry (`${entry.anime_id}:${entry.next_episode}`)}
+        {#each todayEntries as entry (`${entry.anime_id}:${entry.next_episode}:${entry.airing_at}`)}
           {@const marker = episodeMarker(entry, now)}
           <button class="today-row" on:click={() => select(entry.anime_id)}>
             <span class="dot {marker}"></span>
