@@ -275,6 +275,15 @@ pub async fn live_import(
             continue;
         }
 
+        // An entry already here holds progress made in this version. Skip
+        // leaves it alone; Merge replaces it only if the old version's is newer.
+        if let Some(existing) = storage.get_list_entry_full(entry.anime_id).await? {
+            if strategy == DuplicateStrategy::Skip || existing.local_updated >= entry.last_updated {
+                report.skipped_entries += 1;
+                continue;
+            }
+        }
+
         let status = v1_list_status_to_v2(entry.status);
         let score = if entry.score > 0 {
             Some(entry.score)

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { StatusChangePreview } from './api';
-import { cleanupItems, promptFor, requestsFor, resumeItems, sharedWarnings, DEFAULT_CLEANUP_SETTINGS, type CleanupSettings } from './dropCleanup';
+import { cleanupItems, promptFor, filesAlsoDeleted, requestsFor, resumeItems, sharedWarnings, DEFAULT_CLEANUP_SETTINGS, type CleanupSettings } from './dropCleanup';
 
 const settings: CleanupSettings = { ...DEFAULT_CLEANUP_SETTINGS };
 
@@ -8,7 +8,7 @@ function preview(anime_id: number, extra: Partial<StatusChangePreview> = {}): St
   return { anime_id, sonarr: null, sonarr_missing: false, sonarr_error: null, file_count: 0, total_bytes: 0, ...extra };
 }
 
-const series = (sonarr_id: number, monitored: boolean, shared_with: string[] = []) => ({ sonarr_id, title: `Series ${sonarr_id}`, monitored, shared_with });
+const series = (sonarr_id: number, monitored: boolean, shared_with: string[] = [], also_covers: string[] = []) => ({ sonarr_id, title: `Series ${sonarr_id}`, monitored, shared_with, also_covers });
 
 describe('promptFor', () => {
   it('offers cleanup when a show moves into a chosen status', () => {
@@ -75,6 +75,16 @@ describe('sharedWarnings', () => {
       { animeId: 2, title: 'Part 2', sonarr: series(10, true, ['Part 1', 'Part 3']), fileCount: 0, totalBytes: 0 },
     ];
     expect(sharedWarnings(items)).toEqual(['Part 3']);
+  });
+});
+
+describe('filesAlsoDeleted', () => {
+  it('names every other show whose files go with the series, finished ones included', () => {
+    const items = [
+      { animeId: 2, title: 'Season 2', sonarr: series(10, true, [], ['Season 1', 'Season 3']), fileCount: 0, totalBytes: 0 },
+      { animeId: 3, title: 'Season 3', sonarr: series(10, true, [], ['Season 1', 'Season 2']), fileCount: 0, totalBytes: 0 },
+    ];
+    expect(filesAlsoDeleted(items)).toEqual(['Season 1']);
   });
 });
 

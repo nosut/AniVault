@@ -458,3 +458,21 @@ fn score_titles_json_counts_the_derived_english_title() {
     let titles = r#"{"romaji":"Sousou no Frieren 3rd Season","english":null,"english_derived":"Frieren Season 3","synonyms":[]}"#;
     assert_eq!(score_titles_json("Frieren Season 3", titles), 100);
 }
+
+/// The played name says more than the library title does, so it is most likely
+/// a different show: "Naruto Shippuuden" is not "Naruto".
+#[test]
+fn a_library_title_inside_a_longer_played_title_is_not_a_confident_match() {
+    use anivault_core::engine::matcher::score_titles_json;
+    let naruto = r#"{"romaji":"Naruto","synonyms":[]}"#;
+    assert!(score_titles_json("Naruto Shippuuden", naruto) < 40, "low enough that the library scan skips it too");
+}
+
+#[test]
+fn a_shortened_title_or_an_added_year_is_still_a_confident_match() {
+    use anivault_core::engine::matcher::score_titles_json;
+    let frieren = r#"{"romaji":"Sousou no Frieren","english":"Frieren: Beyond Journey's End"}"#;
+    assert_eq!(score_titles_json("Frieren", frieren), 80);
+    let fruits = r#"{"romaji":"Fruits Basket"}"#;
+    assert_eq!(score_titles_json("Fruits Basket (2019)", fruits), 80);
+}

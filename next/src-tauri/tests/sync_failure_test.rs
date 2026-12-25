@@ -199,7 +199,8 @@ async fn delete_sync_rows_for_anime_clears_old_blocked_rows_too() {
         .await
         .unwrap();
 
-    storage.delete_sync_rows_for_anime(1, "anilist").await.unwrap();
+    let newest = storage.newest_sync_row(1, "anilist").await.unwrap();
+    storage.delete_sync_rows_for_anime(1, "anilist", newest).await.unwrap();
 
     assert_eq!(storage.pending_sync_count("anilist").await.unwrap(), 1);
     let (p, _f, b) = storage.sync_status_counts("anilist").await.unwrap();

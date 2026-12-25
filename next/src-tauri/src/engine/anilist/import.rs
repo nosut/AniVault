@@ -118,6 +118,18 @@ pub async fn backfill_derived_titles(
     Ok(derived)
 }
 
+/// The local list status for an AniList `MediaListStatus`.
+pub fn local_status(anilist: &str) -> &'static str {
+    match anilist {
+        // AniVault has no rewatching status; the show is being watched.
+        "CURRENT" | "REPEATING" => "watching",
+        "COMPLETED" => "completed",
+        "PAUSED" => "on_hold",
+        "DROPPED" => "dropped",
+        _ => "plan_to_watch",
+    }
+}
+
 /// Backfill episode counts and airing status for library anime that are still
 /// missing them, fetching from AniList. Best-effort; returns rows updated. Values
 /// already present are preserved (only unknown fields are filled).
@@ -247,13 +259,7 @@ pub async fn import_library(
                 .await?;
 
             let status = entry.status.unwrap_or_else(|| "PLANNING".to_string());
-            let mapped_status = match status.as_str() {
-                "CURRENT" => "watching",
-                "COMPLETED" => "completed",
-                "PAUSED" => "on_hold",
-                "DROPPED" => "dropped",
-                _ => "plan_to_watch",
-            };
+            let mapped_status = local_status(&status);
 
             let merged = merge_entry(
                 storage,

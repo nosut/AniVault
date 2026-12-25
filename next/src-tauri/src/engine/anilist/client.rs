@@ -160,6 +160,7 @@ pub struct AniListDate {
 
 /// Hand-rolled GraphQL client for the AniList API.
 pub struct AniListClient {
+    endpoint: String,
     pub token: String,
     http: reqwest::Client,
 }
@@ -193,8 +194,14 @@ impl std::error::Error for AniListHttpError {}
 impl AniListClient {
     /// Create a new client with the given access token.
     pub fn new(token: String) -> Self {
+        Self::with_endpoint(token, ANILIST_API_URL.to_string())
+    }
+
+    /// A client that talks to `endpoint` instead of AniList, for tests.
+    pub fn with_endpoint(token: String, endpoint: String) -> Self {
         Self {
             token,
+            endpoint,
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(30))
                 .build()
@@ -226,7 +233,7 @@ impl AniListClient {
         let response = loop {
             let response = self
                 .http
-                .post(ANILIST_API_URL)
+                .post(&self.endpoint)
                 .header("Authorization", format!("Bearer {}", self.token))
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json")

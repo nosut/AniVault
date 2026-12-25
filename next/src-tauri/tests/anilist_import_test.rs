@@ -46,3 +46,9 @@ async fn local_wins_when_newer() {
     let entry = storage.get_list_entry_full(1).await.unwrap().unwrap();
     assert_eq!(entry.watched_episodes, 7);
 }
+
+#[test]
+fn a_show_being_rewatched_on_anilist_imports_as_watching() {
+    assert_eq!(anivault_core::engine::anilist::import::local_status("REPEATING"), "watching");
+    assert_eq!(anivault_core::engine::anilist::import::local_status("PLANNING"), "plan_to_watch");
+}

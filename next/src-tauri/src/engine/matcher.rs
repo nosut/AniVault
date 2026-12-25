@@ -48,6 +48,12 @@ pub(crate) fn normalize_title(title: &str) -> String {
         .join(" ")
 }
 
+/// A word that tells releases of a show apart without naming another show.
+fn is_title_noise(word: &str) -> bool {
+    word == "tv"
+        || (word.len() == 4 && word.parse::<u32>().is_ok_and(|y| (1950..2100).contains(&y)))
+}
+
 fn score_title_match(query: &str, candidate: &str) -> u8 {
     let q = normalize_title(query);
     let c = normalize_title(candidate);
@@ -58,7 +64,13 @@ fn score_title_match(query: &str, candidate: &str) -> u8 {
     // unrelated longer one (e.g. "K" or "Air" is a substring of countless titles).
     // Only award the containment score when the shorter (contained) string is
     // long enough to be a meaningful signal.
-    if q.len().min(c.len()) >= 4 && (q.contains(&c) || c.contains(&q)) {
+    //
+    // A query that says *more* than the candidate is usually a different show
+    // ("Naruto Shippuuden" is not "Naruto"), so then only a year or "TV" may be
+    // left over. A query that says less is a shortened title, which is fine.
+    let shortened = c.contains(&q);
+    let only_noise_added = || q.contains(&c) && q.replacen(&c, " ", 1).split_whitespace().all(is_title_noise);
+    if q.len().min(c.len()) >= 4 && (shortened || only_noise_added()) {
         return 80;
     }
     // Simple word-overlap score

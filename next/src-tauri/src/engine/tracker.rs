@@ -6,10 +6,10 @@ use tokio::sync::watch;
 use crate::engine::events::EngineEvent;
 use crate::engine::player_registry::builtin_player_registry;
 use crate::engine::runtime::EngineState;
-use crate::engine::scanner::{scan_active_players, ScannerConfig};
+use crate::engine::scanner::{scan_active_players, ScanResult, ScannerConfig};
 use crate::engine::session::{
-    advance_session, passes_min_watch, process_scan_result, superseded_by, ActivePlayback,
-    EndedPlayback, Observation,
+    advance_session, passes_min_watch, process_scan_result, superseded_by, watched_long_enough,
+    ActivePlayback, EndedPlayback, Observation, SessionKey,
 };
 
 /// Consecutive *unidentified* scans tolerated before a session is treated as
@@ -129,6 +129,17 @@ impl Drop for TrackingLoopGuard {
     }
 }
 
+/// One tick's worth of [`process_scan_result`], recording the episode only once
+/// the open session shows it has been playing for long enough.
+async fn process_tick(
+    state: &EngineState,
+    result: ScanResult,
+    session: Option<&ActivePlayback>,
+    now: i64,
+) -> anyhow::Result<Option<SessionKey>> {
+    process_scan_result(state, result, |key| watched_long_enough(session, key, now)).await
+}
+
 pub async fn run_tracking_loop(
     state: EngineState,
     interval_ms: u64,
@@ -164,7 +175,7 @@ pub async fn run_tracking_loop(
 
         // Update watching status — lock scope must not span .await
         let observed: Observation = if let Some(result) = scan.players.first() {
-            let processed = process_scan_result(&state, result.clone()).await;
+            let processed = process_tick(&state, result.clone(), session.as_ref(), unix_now()).await;
             let identified = match &processed {
                 Ok(Some(key)) => Some(key),
                 _ => None,
@@ -241,7 +252,6 @@ mod tests {
     use super::*;
     use crate::commands::set_setting_inner;
     use crate::engine::runtime::fresh_test_state;
-    use crate::engine::session::{ActivePlayback, SessionKey};
 
     #[tokio::test]
     async fn track_nothing_when_no_active_players() {
@@ -383,5 +393,33 @@ mod tests {
             session.is_none(),
             "the session is closed so it cannot go stale"
         );
+    }
+
+    #[tokio::test]
+    async fn an_episode_counts_only_after_it_has_played_for_two_minutes() {
+        let state = fresh_test_state().await;
+        state.storage.insert_minimal_anime(1, "Cowboy Bebop").await.unwrap();
+        let mut session = None;
+        for (now, expected) in [(1000, None), (1119, None), (1120, Some(3))] {
+            let scan = ScanResult {
+                player_name: "mpv.exe".to_string(),
+                file_path: None,
+                window_title: Some("Cowboy Bebop - 03".to_string()),
+                detected_at_unix: now,
+            };
+            let key = process_tick(&state, scan, session.as_ref(), now).await.unwrap().unwrap();
+            advance_session(&mut session, Observation::Playing(key), now, GRACE_TICKS);
+            let progress = state.storage.get_list_entry(1).await.unwrap().map(|e| e.watched_episodes);
+            assert_eq!(progress, expected, "{}s in", now - 1000);
+        }
+    }
+
+    #[tokio::test]
+    async fn time_on_one_episode_does_not_count_towards_the_next() {
+        let key = |episode| SessionKey { anime_id: 1, episode, file_key: String::new() };
+        let mut session = None;
+        advance_session(&mut session, Observation::Playing(key(5)), 1000, GRACE_TICKS);
+        assert!(watched_long_enough(session.as_ref(), &key(5), 2000));
+        assert!(!watched_long_enough(session.as_ref(), &key(6), 2000));
     }
 }

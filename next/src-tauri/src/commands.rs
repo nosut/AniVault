@@ -1135,6 +1135,9 @@ pub struct CleanupSonarrSeries {
     /// Other Watching/Planning shows this series also covers. Unmonitoring
     /// or removing it affects them too.
     pub shared_with: Vec<String>,
+    /// Every other show in the library this series covers, whatever its
+    /// status. Deleting the series' files takes theirs too.
+    pub also_covers: Vec<String>,
 }
 
 /// Sonarr's view of one show, as the status-change prompts need it.
@@ -1148,32 +1151,42 @@ pub enum SonarrStanding {
 }
 
 /// Resolve each target show to its Sonarr series the way the coverage check
-/// does (mapping, link, then title), noting the active shows that share it.
+/// does (mapping, link, then title), noting the `library` shows that share it.
 pub fn sonarr_standings(
     targets: &[crate::engine::storage::CoverageCandidateRow],
-    active: &[crate::engine::storage::CoverageCandidateRow],
+    library: &[crate::engine::storage::CoverageCandidateRow],
     series: &[crate::engine::sonarr::client::SonarrSeriesRaw],
     mapped: &[(i64, i64)],
     links: &[crate::engine::storage::CoverageLinkDb],
 ) -> std::collections::HashMap<i64, SonarrStanding> {
     use crate::engine::sonarr::coverage::{classify, CoverageState};
-    let active_rows = classify(active, series, mapped, links);
+    let library_rows = classify(library, series, mapped, links);
+    let active: std::collections::HashSet<i64> = library
+        .iter()
+        .filter(|c| matches!(c.list_status.as_str(), "watching" | "plan_to_watch"))
+        .map(|c| c.anime_id)
+        .collect();
     classify(targets, series, mapped, links)
         .into_iter()
         .map(|row| {
             let standing = match row.state {
                 CoverageState::Covered { sonarr_id, .. } => {
                     let s = series.iter().find(|s| s.id == sonarr_id);
+                    let others: Vec<_> = library_rows
+                        .iter()
+                        .filter(|a| a.anime_id != row.anime_id)
+                        .filter(|a| matches!(a.state, CoverageState::Covered { sonarr_id: id, .. } if id == sonarr_id))
+                        .collect();
                     SonarrStanding::Series(CleanupSonarrSeries {
                         sonarr_id,
                         title: s.map(|s| s.title.clone()).unwrap_or_default(),
                         monitored: s.is_some_and(|s| s.monitored),
-                        shared_with: active_rows
+                        shared_with: others
                             .iter()
-                            .filter(|a| a.anime_id != row.anime_id)
-                            .filter(|a| matches!(a.state, CoverageState::Covered { sonarr_id: id, .. } if id == sonarr_id))
+                            .filter(|a| active.contains(&a.anime_id))
                             .map(|a| a.title.clone())
                             .collect(),
+                        also_covers: others.iter().map(|a| a.title.clone()).collect(),
                     })
                 }
                 CoverageState::Missing => SonarrStanding::Missing,
@@ -1216,10 +1229,10 @@ pub async fn get_status_change_preview_inner(
         match client.fetch_series().await {
             Ok(series) => {
                 let targets = state.storage.coverage_candidates_for(&anime_ids).await?;
-                let active = state.storage.coverage_candidates().await?;
+                let library = state.storage.coverage_candidates_all().await?;
                 let mapped = state.storage.sonarr_mapped_pairs().await?;
                 let links = state.storage.coverage_links().await?;
-                standings = sonarr_standings(&targets, &active, &series, &mapped, &links);
+                standings = sonarr_standings(&targets, &library, &series, &mapped, &links);
             }
             Err(e) => sonarr_error = Some(e.to_string()),
         }
@@ -4411,10 +4424,27 @@ mod tests {
                 title: "Big Show".into(),
                 monitored: false,
                 shared_with: vec!["Big Show".into()],
+                also_covers: vec!["Big Show".into()],
             })
         );
         assert_eq!(standings[&3], SonarrStanding::Missing);
         assert_eq!(standings[&4], SonarrStanding::Untracked);
+    }
+
+    #[test]
+    fn sonarr_standings_name_finished_shows_whose_files_the_series_holds() {
+        let series = vec![sonarr_series(10, "Big Show", true)];
+        let dropped = coverage_cand(2, "Big Show 2nd Season", "dropped");
+        let library = vec![coverage_cand(1, "Big Show", "completed"), dropped.clone()];
+        let links = vec![crate::engine::storage::CoverageLinkDb { anime_id: 2, sonarr_id: Some(10), ignored: false }];
+        let standings = sonarr_standings(&[dropped], &library, &series, &[(1, 10)], &links);
+        match &standings[&2] {
+            SonarrStanding::Series(s) => {
+                assert_eq!(s.also_covers, ["Big Show"]);
+                assert!(s.shared_with.is_empty(), "nobody is still watching a completed show");
+            }
+            other => panic!("expected a series, got {other:?}"),
+        }
     }
 
     #[test]

@@ -140,9 +140,18 @@ export function resumeItems(shows: CleanupShow[], previews: StatusChangePreview[
 
 /// The other active shows a set of drop items would affect, by series.
 export function sharedWarnings(items: CleanupItem[]): string[] {
+  return othersIn(items, (s) => s.shared_with);
+}
+
+/// The other shows whose files go too when Sonarr deletes these series' files.
+export function filesAlsoDeleted(items: CleanupItem[]): string[] {
+  return othersIn(items, (s) => s.also_covers);
+}
+
+function othersIn(items: CleanupItem[], pick: (series: CleanupSonarrSeries) => string[]): string[] {
   const titles = new Set<string>();
-  const dropping = new Set(items.map((i) => i.title));
-  for (const i of items) for (const t of i.sonarr?.shared_with ?? []) if (!dropping.has(t)) titles.add(t);
+  const chosen = new Set(items.map((i) => i.title));
+  for (const i of items) for (const t of i.sonarr ? pick(i.sonarr) : []) if (!chosen.has(t)) titles.add(t);
   return [...titles];
 }
 

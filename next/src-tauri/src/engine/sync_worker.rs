@@ -136,7 +136,7 @@ fn unix_now() -> i64 {
 /// 1. Loads the stored access token — exits early if none (or if rejected).
 /// 2. Fetches up to 50 pending sync rows and groups them by `anime_id`.
 /// 3. Pushes the live list state for each anime (see `resolve_sync_push`).
-/// 4. On success: deletes every queued row for that anime.
+/// 4. On success: deletes the anime's rows queued before the push.
 /// 5. On failure: see `handle_push_failure`. A rejected token stops the pass.
 /// `drain_queue`, with the outcome on the problem board: a pass that can't
 /// run (login unreadable, database error) would otherwise leave the Sync
@@ -156,8 +156,12 @@ pub async fn drain_queue(state: &EngineState) -> anyhow::Result<()> {
         Some(t) => t,
         None => return Ok(()), // not connected, nothing to drain
     };
-    let client = AniListClient::new(token);
+    drain_queue_with(state, &AniListClient::new(token)).await
+}
 
+/// [`drain_queue`] through a given client.
+pub async fn drain_queue_with(state: &EngineState, client: &AniListClient) -> anyhow::Result<()> {
+    let _pass = state.sync_lock.lock().await;
     let rows = state.storage.fetch_pending_sync_rows("anilist", 50).await?;
     if rows.is_empty() {
         return Ok(());
@@ -181,6 +185,9 @@ pub async fn drain_queue(state: &EngineState) -> anyhow::Result<()> {
 
     let mut any_success = false;
     for anime_id in order {
+        // Taken before the live entry is read: every row up to here is covered by
+        // this push, while a change made during it queues a later row that stays.
+        let covered = state.storage.newest_sync_row(anime_id, "anilist").await?;
         let push = resolve_sync_push(&state.storage, anime_id, latest_payload[&anime_id]).await?;
         match client
             .push_list_entry(anime_id, push.status.as_deref(), push.progress, push.score)
@@ -190,7 +197,7 @@ pub async fn drain_queue(state: &EngineState) -> anyhow::Result<()> {
                 any_success = true;
                 state
                     .storage
-                    .delete_sync_rows_for_anime(anime_id, "anilist")
+                    .delete_sync_rows_for_anime(anime_id, "anilist", covered)
                     .await?;
             }
             Err(err) => {

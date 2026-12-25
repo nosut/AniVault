@@ -292,6 +292,7 @@ async fn playing_an_indexed_file_records_its_indexed_episode() {
             window_title: Some(name),
             detected_at_unix: 1_782_769_000,
         },
+        |_| true,
     )
     .await
     .unwrap();

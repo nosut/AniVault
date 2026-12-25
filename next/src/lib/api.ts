@@ -1012,6 +1012,8 @@ export interface CleanupSonarrSeries {
   monitored: boolean;
   /** Other Watching/Planning shows this series also covers. */
   shared_with: string[];
+  /** Every other library show in this series, whatever its status. */
+  also_covers: string[];
 }
 
 export interface StatusChangePreview {

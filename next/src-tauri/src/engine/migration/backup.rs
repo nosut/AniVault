@@ -187,68 +187,15 @@ pub async fn import_database_from_path(
     import_database(storage, &json).await
 }
 
-/// Import a database export JSON string into the current DB.
-/// Uses upsert semantics (INSERT OR REPLACE).
+/// Import a database export JSON string into the current DB, all or nothing.
+/// List entries changed here since the export was made are kept, and history
+/// already present is not added again, so importing a file twice is harmless.
 pub async fn import_database(
     storage: &Storage,
     json: &str,
 ) -> anyhow::Result<super::importer::MigrationReport> {
     let export: DatabaseExport = serde_json::from_str(json)?;
-
-    let mut report = super::importer::MigrationReport::default();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-
-    for anime in &export.anime {
-        let ep_count = anime.episode_count.unwrap_or(0);
-        // The full upsert: the narrow one drops type, airing status and synopsis.
-        storage
-            .upsert_anime_full(
-                anime.id,
-                &anime.titles_json,
-                ep_count,
-                anime.image_url.as_deref(),
-                anime.synopsis.as_deref(),
-                anime.anime_type.as_deref(),
-                anime.status.as_deref(),
-                anime.last_modified,
-            )
-            .await?;
-        report.imported_anime += 1;
-    }
-
-    for entry in &export.list_entries {
-        storage
-            .upsert_list_entry_full(
-                entry.anime_id,
-                &entry.status,
-                entry.watched_episodes,
-                entry.score,
-                entry.notes.as_deref().unwrap_or(""),
-                now,
-                entry.remote_updated.unwrap_or(0),
-            )
-            .await?;
-        report.imported_entries += 1;
-    }
-
-    for wh in &export.watch_history {
-        storage
-            .append_watch_history(
-                wh.anime_id,
-                wh.episode,
-                wh.file_path.as_deref(),
-                wh.player.as_deref(),
-                &wh.source,
-                wh.watched_at,
-            )
-            .await?;
-        report.imported_history += 1;
-    }
-
-    Ok(report)
+    storage.import_export(&export).await
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -392,5 +339,53 @@ mod tests {
         for f in safety_backups {
             std::fs::remove_file(f.path()).ok();
         }
+    }
+
+    async fn storage_with_progress(episodes: i32, local_updated: i64) -> Storage {
+        let storage = Tests::new_in_memory().await;
+        storage.upsert_anime(1, r#"{"romaji":"Test"}"#, 12, None, 1000).await.unwrap();
+        storage.upsert_list_entry_full(1, "watching", episodes, None, "", local_updated, 0).await.unwrap();
+        storage
+    }
+
+    #[tokio::test]
+    async fn importing_the_same_export_twice_does_not_duplicate_history() {
+        let storage = storage_with_progress(5, 2000).await;
+        storage.append_watch_history(1, 5, None, Some("mpv.exe"), "auto-detect", 2000).await.unwrap();
+        let json = export_database(&storage).await.unwrap();
+        let report = import_database(&storage, &json).await.unwrap();
+        assert_eq!(report.imported_history, 0);
+        assert_eq!(storage.list_recent_watch_history(10).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn importing_an_older_export_keeps_newer_progress() {
+        let old = export_database(&storage_with_progress(3, 2000).await).await.unwrap();
+        let storage = storage_with_progress(8, 3000).await;
+        let report = import_database(&storage, &old).await.unwrap();
+        assert_eq!(storage.get_list_entry(1).await.unwrap().unwrap().watched_episodes, 8);
+        assert_eq!(report.skipped_entries, 1);
+    }
+
+    #[tokio::test]
+    async fn importing_a_newer_export_updates_progress() {
+        let newer = export_database(&storage_with_progress(8, 3000).await).await.unwrap();
+        let storage = storage_with_progress(3, 2000).await;
+        import_database(&storage, &newer).await.unwrap();
+        let entry = storage.get_list_entry_full(1).await.unwrap().unwrap();
+        assert_eq!((entry.watched_episodes, entry.local_updated), (8, 3000));
+    }
+
+    #[tokio::test]
+    async fn a_failed_import_leaves_nothing_behind() {
+        let json = export_database(&storage_with_progress(3, 2000).await).await.unwrap();
+        let mut export: DatabaseExport = serde_json::from_str(&json).unwrap();
+        // History for a show the file doesn't contain breaks the import part way.
+        export.watch_history.push(WatchHistoryExport {
+            anime_id: 999, episode: 1, file_path: None, player: None, watched_at: 1, source: "x".into(),
+        });
+        let storage = Tests::new_in_memory().await;
+        assert!(import_database(&storage, &serde_json::to_string(&export).unwrap()).await.is_err());
+        assert!(storage.fetch_anime(1).await.unwrap().is_none());
     }
 }

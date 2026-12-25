@@ -222,3 +222,35 @@ async fn run_migration_inner_returns_error_when_no_v1_data_found() {
     assert!(result.is_err());
     assert!(result.unwrap_err().contains("No v1 data found"));
 }
+
+async fn import_over_an_existing_entry(tag: &str, local_updated: i64, strategy: DuplicateStrategy) -> (String, i32) {
+    let storage = Storage::connect("sqlite::memory:").await.unwrap();
+    storage.migrate().await.unwrap();
+    storage.upsert_anime(10, r#"{"romaji":"Frieren"}"#, 28, None, 1).await.unwrap();
+    storage.upsert_list_entry_full(10, "completed", 28, Some(95), "mine", local_updated, 0).await.unwrap();
+    // The v1 entry was last updated at 1000.
+    let db_path = create_v1_sqlite(tag, &[(10, "Frieren", 5)]).await;
+    let paths = V1DataPaths { sqlite_path: Some(db_path.clone()), ..Default::default() };
+    live_import(&storage, &paths, strategy).await.unwrap();
+    let _ = std::fs::remove_file(&db_path);
+    let entry = storage.get_list_entry_full(10).await.unwrap().unwrap();
+    (entry.status, entry.watched_episodes)
+}
+
+#[tokio::test]
+async fn skip_existing_leaves_an_existing_list_entry_alone() {
+    let kept = import_over_an_existing_entry("skip_entry", 500, DuplicateStrategy::Skip).await;
+    assert_eq!(kept, ("completed".to_string(), 28));
+}
+
+#[tokio::test]
+async fn merge_keeps_a_list_entry_changed_since_the_old_version() {
+    let kept = import_over_an_existing_entry("merge_newer", 2000, DuplicateStrategy::Merge).await;
+    assert_eq!(kept, ("completed".to_string(), 28));
+}
+
+#[tokio::test]
+async fn merge_takes_the_old_versions_entry_when_it_is_newer() {
+    let (_, episodes) = import_over_an_existing_entry("merge_older", 500, DuplicateStrategy::Merge).await;
+    assert_eq!(episodes, 5);
+}

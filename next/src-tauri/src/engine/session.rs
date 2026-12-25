@@ -142,6 +142,17 @@ pub fn passes_min_watch(watched_secs: i64, min_minutes: i64) -> bool {
     watched_secs >= min_minutes.max(0) * 60
 }
 
+/// How long an episode must play before it counts as watched. Opening the
+/// wrong file for a moment must not move progress, complete a show, or reach
+/// AniList.
+const RECORD_AFTER_SECS: i64 = 120;
+
+/// Whether the episode `key` names has been playing long enough at `now` to
+/// count as watched. `session` is the one open before this tick.
+pub fn watched_long_enough(session: Option<&ActivePlayback>, key: &SessionKey, now: i64) -> bool {
+    session.is_some_and(|s| same_session(&s.key, key) && now - s.started_at >= RECORD_AFTER_SECS)
+}
+
 /// Whether an ended session was immediately superseded by the session that
 /// replaced it — the player advancing itself through a playlist or folder queue.
 ///
@@ -183,9 +194,13 @@ pub fn guess_episode(file_path: Option<&str>, window_title: Option<&str>) -> Opt
     None
 }
 
+/// Identify what a player is showing and, when `should_record` agrees, record
+/// it as watched. The tracker holds recording back until the episode has been
+/// on screen for a while (see [`watched_long_enough`]).
 pub async fn process_scan_result(
     state: &EngineState,
     result: ScanResult,
+    should_record: impl FnOnce(&SessionKey) -> bool,
 ) -> anyhow::Result<Option<SessionKey>> {
     let fp = result.file_path.as_deref().unwrap_or("");
     let recognition = recognize_file(fp, result.window_title.as_deref(), &state.storage).await?;
@@ -234,11 +249,13 @@ pub async fn process_scan_result(
                 .clone()
                 .or_else(|| result.window_title.clone())
                 .unwrap_or_default();
-            session_key = Some(SessionKey {
+            let key = SessionKey {
                 anime_id,
                 episode,
                 file_key,
-            });
+            };
+            let record = should_record(&key);
+            session_key = Some(key);
 
             // Remember a fresh (not-yet-known) file so it's known next time — but
             // only if `fp` is a real path. mpv/VLC provide only the window title,
@@ -267,18 +284,20 @@ pub async fn process_scan_result(
                     evidence: format!("auto match: {fp}"),
                 }));
 
-            let hist_path = crate::engine::matcher::looks_like_path(fp).then_some(fp);
-            record_progress(
-                state,
-                anime_id,
-                episode,
-                Some(result.player_name.as_str()),
-                hist_path,
-                "auto-detect",
-            )
-            .await
-            // Already on the problem board; tracking carries on.
-            .ok();
+            if record {
+                let hist_path = crate::engine::matcher::looks_like_path(fp).then_some(fp);
+                record_progress(
+                    state,
+                    anime_id,
+                    episode,
+                    Some(result.player_name.as_str()),
+                    hist_path,
+                    "auto-detect",
+                )
+                .await
+                // Already on the problem board; tracking carries on.
+                .ok();
+            }
         }
     }
 

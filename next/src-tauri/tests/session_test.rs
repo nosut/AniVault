@@ -21,7 +21,7 @@ async fn process_scan_result_emits_playback_detected_event() {
     let state = make_state().await;
     let result = make_scan_result("mpv.exe", "D:/Anime/Show - 01.mkv", "Show - 01");
 
-    process_scan_result(&state, result).await.unwrap();
+    process_scan_result(&state, result, |_| true).await.unwrap();
 
     let events = state.events.drain();
     assert_eq!(events.len(), 1);
@@ -47,7 +47,7 @@ async fn process_scan_result_auto_confirms_high_confidence() {
         "Cowboy Bebop - 01",
     );
 
-    process_scan_result(&state, result).await.unwrap();
+    process_scan_result(&state, result, |_| true).await.unwrap();
 
     // Events: AnimeIdentified (auto-confirm) + StatusChanged (the new list
     // entry starts as watching) + ProgressAdvanced (history recording, since
@@ -107,7 +107,7 @@ async fn process_scan_result_records_watch_history_on_advance() {
         .unwrap();
 
     let result = make_scan_result("mpv.exe", "D:/Anime/Cowboy Bebop - 01.mkv", "Cowboy Bebop - 01");
-    process_scan_result(&state, result).await.unwrap();
+    process_scan_result(&state, result, |_| true).await.unwrap();
 
     let history = state.storage.list_recent_watch_history(10).await.unwrap();
     assert_eq!(history.len(), 1, "auto-detected playback should record a watch-history row");
@@ -118,7 +118,7 @@ async fn process_scan_result_records_watch_history_on_advance() {
     // Re-detecting the same episode (a later scan tick of the same file) must not
     // create a duplicate row — history advances once per newly-watched episode.
     let again = make_scan_result("mpv.exe", "D:/Anime/Cowboy Bebop - 01.mkv", "Cowboy Bebop - 01");
-    process_scan_result(&state, again).await.unwrap();
+    process_scan_result(&state, again, |_| true).await.unwrap();
     let history = state.storage.list_recent_watch_history(10).await.unwrap();
     assert_eq!(history.len(), 1, "re-detecting the same episode must not duplicate history");
 }
@@ -138,7 +138,7 @@ async fn process_scan_result_returns_a_session_key_for_identified_playback() {
         "Cowboy Bebop - 01",
     );
 
-    let key = process_scan_result(&state, result)
+    let key = process_scan_result(&state, result, |_| true)
         .await
         .unwrap()
         .expect("identified playback opens a session");
@@ -157,7 +157,7 @@ async fn process_scan_result_returns_no_session_key_for_unknown_playback() {
     );
 
     assert!(
-        process_scan_result(&state, result).await.unwrap().is_none(),
+        process_scan_result(&state, result, |_| true).await.unwrap().is_none(),
         "playback with no confident library match must not open a session"
     );
 }
@@ -179,7 +179,7 @@ async fn process_scan_result_falls_back_to_the_window_title_as_the_session_key()
         detected_at_unix: 1_782_769_000,
     };
 
-    let key = process_scan_result(&state, result)
+    let key = process_scan_result(&state, result, |_| true)
         .await
         .unwrap()
         .expect("title-only playback still opens a session");
@@ -197,21 +197,21 @@ async fn process_scan_result_records_a_rewatched_episode_once() {
     for ep in 1..=3 {
         let name = format!("Cowboy Bebop - 0{ep}");
         let r = make_scan_result("mpv.exe", &format!("D:/Anime/{name}.mkv"), &name);
-        process_scan_result(&state, r).await.unwrap();
+        process_scan_result(&state, r, |_| true).await.unwrap();
     }
     state.events.drain();
 
     // Rewatching episode 2, below progress 3: the history must show it as the
     // latest watch, so "up next" after playback is episode 3, not episode 1.
     let r = make_scan_result("mpv.exe", "D:/Anime/Cowboy Bebop - 02.mkv", "Cowboy Bebop - 02");
-    process_scan_result(&state, r).await.unwrap();
+    process_scan_result(&state, r, |_| true).await.unwrap();
     let history = state.storage.list_recent_watch_history_for_anime(1, 10).await.unwrap();
     assert_eq!(history.len(), 4, "a rewatch adds a history row");
     assert_eq!(history[0].episode, 2, "the rewatch is the newest row");
 
     // Later ticks of the same rewatch must not add more rows.
     let r = make_scan_result("mpv.exe", "D:/Anime/Cowboy Bebop - 02.mkv", "Cowboy Bebop - 02");
-    process_scan_result(&state, r).await.unwrap();
+    process_scan_result(&state, r, |_| true).await.unwrap();
     let history = state.storage.list_recent_watch_history_for_anime(1, 10).await.unwrap();
     assert_eq!(history.len(), 4, "repeated ticks of a rewatch write once");
 
@@ -220,4 +220,13 @@ async fn process_scan_result_records_a_rewatched_episode_once() {
     assert_eq!(entry.watched_episodes, 3);
     let events = state.events.drain();
     assert!(!events.iter().any(|e| matches!(e, EngineEvent::ProgressAdvanced { .. })));
+}
+
+#[tokio::test]
+async fn a_longer_title_does_not_record_progress_on_the_shorter_show() {
+    let state = make_state().await;
+    state.storage.insert_minimal_anime(1, "Naruto").await.unwrap();
+    let r = make_scan_result("mpv.exe", "D:/Anime/Naruto Shippuuden - 05.mkv", "Naruto Shippuuden - 05");
+    assert!(process_scan_result(&state, r, |_| true).await.unwrap().is_none());
+    assert!(state.storage.get_list_entry(1).await.unwrap().is_none());
 }

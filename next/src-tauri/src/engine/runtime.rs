@@ -19,6 +19,7 @@ pub async fn fresh_test_state() -> EngineState {
         app_handle: None,
         library_folders_changed: Arc::new(tokio::sync::Notify::new()),
         problems: Default::default(),
+        sync_lock: Default::default(),
     }
 }
 
@@ -35,6 +36,9 @@ pub struct EngineState {
     pub library_folders_changed: Arc<tokio::sync::Notify>,
     /// Background failures the user should see; see `problems`.
     pub problems: crate::engine::problems::ProblemBoard,
+    /// Held for a whole AniList sync pass, so the background worker and
+    /// "Sync now" can't push the same shows at once and out of order.
+    pub sync_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl EngineState {
@@ -126,6 +130,7 @@ pub async fn initialize_engine_at(
         app_handle,
         library_folders_changed: Arc::new(tokio::sync::Notify::new()),
         problems: Default::default(),
+        sync_lock: Default::default(),
     })
 }
 

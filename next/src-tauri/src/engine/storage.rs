@@ -1565,6 +1565,26 @@ impl Storage {
         anime_status: Option<&str>,
         last_modified: i64,
     ) -> anyhow::Result<()> {
+        let mut conn = self.pool.acquire().await?;
+        Self::upsert_anime_full_on(
+            &mut conn, id, titles_json, episode_count, image_url, synopsis, anime_type, anime_status,
+            last_modified,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upsert_anime_full_on(
+        conn: &mut sqlx::SqliteConnection,
+        id: i64,
+        titles_json: &str,
+        episode_count: i32,
+        image_url: Option<&str>,
+        synopsis: Option<&str>,
+        anime_type: Option<&str>,
+        anime_status: Option<&str>,
+        last_modified: i64,
+    ) -> anyhow::Result<()> {
         sqlx::query(
             "INSERT INTO anime (id, titles_json, type, status, episode_count, image_url, synopsis, last_modified)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -1587,9 +1607,82 @@ impl Storage {
         .bind(image_url)
         .bind(synopsis)
         .bind(last_modified)
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         Ok(())
+    }
+
+    /// Import a JSON export in one transaction; see `backup::import_database`.
+    pub async fn import_export(
+        &self,
+        export: &crate::engine::migration::backup::DatabaseExport,
+    ) -> anyhow::Result<crate::engine::migration::MigrationReport> {
+        let mut report = crate::engine::migration::MigrationReport::default();
+        let mut tx = self.pool.begin().await?;
+        for a in &export.anime {
+            Self::upsert_anime_full_on(
+                &mut tx,
+                a.id,
+                &a.titles_json,
+                a.episode_count.unwrap_or(0),
+                a.image_url.as_deref(),
+                a.synopsis.as_deref(),
+                a.anime_type.as_deref(),
+                a.status.as_deref(),
+                a.last_modified,
+            )
+            .await?;
+            report.imported_anime += 1;
+        }
+        for e in &export.list_entries {
+            let written = sqlx::query(
+                "INSERT INTO list_entry (anime_id, status, watched_episodes, score, notes, local_updated, remote_updated)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(anime_id) DO UPDATE SET
+                   status = excluded.status,
+                   watched_episodes = excluded.watched_episodes,
+                   score = excluded.score,
+                   notes = excluded.notes,
+                   local_updated = excluded.local_updated,
+                   remote_updated = excluded.remote_updated
+                 WHERE excluded.local_updated > list_entry.local_updated",
+            )
+            .bind(e.anime_id)
+            .bind(&e.status)
+            .bind(e.watched_episodes)
+            .bind(e.score)
+            .bind(e.notes.as_deref().unwrap_or(""))
+            .bind(e.local_updated)
+            .bind(e.remote_updated.unwrap_or(0))
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if written > 0 {
+                report.imported_entries += 1;
+            } else {
+                report.skipped_entries += 1;
+            }
+        }
+        for h in &export.watch_history {
+            report.imported_history += sqlx::query(
+                "INSERT INTO watch_history (anime_id, episode, file_path, player, source, watched_at)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6
+                 WHERE NOT EXISTS (
+                   SELECT 1 FROM watch_history
+                   WHERE anime_id = ?1 AND episode = ?2 AND source = ?5 AND watched_at = ?6)",
+            )
+            .bind(h.anime_id)
+            .bind(h.episode)
+            .bind(h.file_path.as_deref())
+            .bind(h.player.as_deref())
+            .bind(&h.source)
+            .bind(h.watched_at)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected() as usize;
+        }
+        tx.commit().await?;
+        Ok(report)
     }
 
     pub async fn upsert_list_entry_full(
@@ -1722,14 +1815,26 @@ impl Storage {
 
     /// Delete every queued row for one anime: a successful push reflects the
     /// live list entry, so older rows (blocked ones included) are settled too.
+    pub async fn newest_sync_row(&self, anime_id: i64, service: &str) -> anyhow::Result<i64> {
+        Ok(sqlx::query_scalar(
+            "SELECT COALESCE(MAX(id), 0) FROM sync_queue WHERE anime_id = ?1 AND service = ?2",
+        )
+        .bind(anime_id)
+        .bind(service)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     pub async fn delete_sync_rows_for_anime(
         &self,
         anime_id: i64,
         service: &str,
+        up_to_id: i64,
     ) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM sync_queue WHERE anime_id = ?1 AND service = ?2")
+        sqlx::query("DELETE FROM sync_queue WHERE anime_id = ?1 AND service = ?2 AND id <= ?3")
             .bind(anime_id)
             .bind(service)
+            .bind(up_to_id)
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -2476,6 +2581,14 @@ impl Storage {
                 list_status: r.get("status"),
             })
             .collect())
+    }
+
+    /// Every show on the list, whatever its status.
+    pub async fn coverage_candidates_all(&self) -> anyhow::Result<Vec<CoverageCandidateRow>> {
+        let ids: Vec<i64> = sqlx::query_scalar("SELECT anime_id FROM list_entry")
+            .fetch_all(&self.pool)
+            .await?;
+        self.coverage_candidates_for(&ids).await
     }
 
     /// Coverage candidates for specific entries, whatever their list status,

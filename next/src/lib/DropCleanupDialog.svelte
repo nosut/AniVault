@@ -1,7 +1,7 @@
 <script lang="ts">
   import { createEventDispatcher } from 'svelte';
   import { deleteAnimeFiles, getStatusChangePreview, removeFromSonarr, setSonarrMonitored } from './api';
-  import { cleanupItems, loadCleanupSettings, sharedWarnings, STATUS_LABELS, type CleanupItem, type CleanupRequest, type SonarrAction } from './dropCleanup';
+  import { cleanupItems, filesAlsoDeleted, loadCleanupSettings, sharedWarnings, STATUS_LABELS, type CleanupItem, type CleanupRequest, type SonarrAction } from './dropCleanup';
   import { formatBytes } from './fileSize';
   import PromptDialog from './PromptDialog.svelte';
   import ErrorNotice from './ErrorNotice.svelte';
@@ -24,6 +24,8 @@
 
   let sonarrAction: SonarrAction = 'unmonitor';
   let deleteSonarrFiles = false;
+  // Set when the user agrees to lose other shows' files with the series.
+  let othersAgreed = false;
   // Deleting files is the destructive choice, so it starts unticked.
   let deleteLocalFiles = false;
 
@@ -40,6 +42,7 @@
     // The next queued prompt reuses this component; start it from the defaults.
     sonarrAction = 'unmonitor';
     deleteSonarrFiles = false;
+    othersAgreed = false;
     // Asking to clean up a show is asking for its files to go, so that one
     // starts ticked; they still go to the Recycle Bin.
     deleteLocalFiles = req.kind === 'cleanup';
@@ -84,6 +87,12 @@
   $: fileCount = withFiles.reduce((n, i) => n + i.fileCount, 0);
   $: fileBytes = withFiles.reduce((n, i) => n + i.totalBytes, 0);
   $: shared = sharedWarnings(items);
+  $: deletingSeriesFiles = inSonarr.length > 0 && sonarrAction === 'remove' && deleteSonarrFiles;
+  $: alsoDeleted = filesAlsoDeleted(items);
+  $: seriesTitles = [...new Set(inSonarr.map((i) => i.sonarr?.title ?? ''))];
+  // Unticking the deletion withdraws the agreement with it.
+  $: if (!deletingSeriesFiles) othersAgreed = false;
+  $: needsAgreement = deletingSeriesFiles && alsoDeleted.length > 0 && !othersAgreed;
   $: nothingChosen = (inSonarr.length === 0 || sonarrAction === 'keep') && (withFiles.length === 0 || !deleteLocalFiles);
   $: named = items.length > 0 ? items : request.shows;
   $: heading = named.length === 1 ? named[0]!.title : `${named.length} shows`;
@@ -182,6 +191,12 @@
           <label><input type="radio" bind:group={sonarrAction} value="remove" /> Remove the series from Sonarr</label>
           {#if sonarrAction === 'remove'}
             <label class="nested"><input type="checkbox" bind:checked={deleteSonarrFiles} /> Also have Sonarr delete its files</label>
+            {#if deleteSonarrFiles}
+              <p class="warning">Sonarr deletes every file it has for {seriesTitles.join(', ')}, all seasons included.</p>
+              {#if alsoDeleted.length > 0}
+                <label class="nested"><input type="checkbox" bind:checked={othersAgreed} /> Delete the files for {alsoDeleted.join(', ')} too</label>
+              {/if}
+            {/if}
           {/if}
           {#if removing}
             <p class="hint">Once the show is gone, AniVault can't find this series for you, and Sonarr keeps downloading it unless you stop it here.</p>
@@ -215,13 +230,13 @@
           {#if nothingChosen}
             <button class="primary" on:click={() => finish(true)} disabled={busy}>Remove</button>
           {:else}
-            <button class="primary" on:click={apply} disabled={busy}>{busy ? 'Working…' : 'Clean up and remove'}</button>
+            <button class="primary" on:click={apply} disabled={busy || needsAgreement}>{busy ? 'Working…' : 'Clean up and remove'}</button>
           {/if}
         </div>
       {:else}
         <div class="actions">
           <button on:click={() => finish(false)} disabled={busy}>Skip</button>
-          <button class="primary" on:click={apply} disabled={busy || nothingChosen}>{busy ? 'Working…' : 'Apply'}</button>
+          <button class="primary" on:click={apply} disabled={busy || nothingChosen || needsAgreement}>{busy ? 'Working…' : 'Apply'}</button>
         </div>
       {/if}
     {/if}
