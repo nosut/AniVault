@@ -505,3 +505,25 @@ async fn confirming_a_series_without_an_episode_number_says_why_it_cannot() {
     let err = confirm_identification(&state, "Show.mkv - mpv", 1, 0).await.unwrap_err();
     assert!(err.to_string().contains("episode number"), "{err}");
 }
+
+#[test]
+fn a_short_title_inside_another_word_or_mid_title_is_not_a_match() {
+    use anivault_core::engine::matcher::score_titles_json;
+    assert!(score_titles_json("Gate", r#"{"romaji":"Steins;Gate"}"#) < 40);
+    assert!(score_titles_json("Another", r#"{"romaji":"Yet Another World"}"#) < 40);
+    // Whole words still count, at the start or when there are several.
+    assert_eq!(score_titles_json("Gate", r#"{"romaji":"Gate: Jieitai Kanochi nite"}"#), 80);
+    assert_eq!(score_titles_json("no Hitorigoto", r#"{"romaji":"Kusuriya no Hitorigoto"}"#), 80);
+}
+
+#[tokio::test]
+async fn a_file_the_user_unmapped_is_not_matched_again_by_playing_it() {
+    let state = fresh_test_state().await;
+    state.storage.insert_minimal_anime(1, "Vinland Saga").await.unwrap();
+    let path = "D:/Anime/Vinland Saga - 05.mkv";
+    state.storage.upsert_file_index(path, Some(1), 5, 100, MappingSource::Automatic, 1).await.unwrap();
+    state.storage.unmap_file_indexes(&[path.to_string()]).await.unwrap();
+    let result = recognize_file(path, None, &state.storage).await.unwrap();
+    // Still offered as a guess, below what tracking acts on by itself.
+    assert!(result.candidates[0].confidence < 60, "{:?}", result.candidates);
+}

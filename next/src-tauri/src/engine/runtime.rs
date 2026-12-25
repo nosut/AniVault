@@ -21,6 +21,9 @@ pub async fn fresh_test_state() -> EngineState {
         problems: Default::default(),
         sync_lock: Default::default(),
         synopsis_tried: Default::default(),
+        sonarr_series: Default::default(),
+        queue_places: Default::default(),
+        corrections: Default::default(),
     }
 }
 
@@ -43,6 +46,44 @@ pub struct EngineState {
     /// When each show's missing synopsis was last looked up on AniList, so a
     /// show that has none isn't looked up on every visit.
     pub synopsis_tried: Arc<std::sync::Mutex<std::collections::HashMap<i64, std::time::Instant>>>,
+    pub sonarr_series: SeriesCache,
+    /// Where each Sonarr queue item belongs; see `get_download_queue_inner`.
+    pub queue_places: Arc<std::sync::Mutex<QueuePlaces>>,
+    pub corrections: Arc<std::sync::Mutex<crate::engine::now_tracking::Corrections>>,
+}
+
+/// (Sonarr series, Sonarr episode) to (show, its episode number), and until
+/// when that answer is used.
+pub type QueuePlaces =
+    std::collections::HashMap<(i64, i64), (std::time::Instant, Option<(i64, Option<i32>)>)>;
+
+type SeriesList = Arc<Vec<crate::engine::sonarr::client::SonarrSeriesRaw>>;
+
+/// Sonarr's series list as last downloaded, and from which address.
+#[derive(Clone, Default)]
+pub struct SeriesCache(Arc<std::sync::Mutex<Option<(String, std::time::Instant, SeriesList)>>>);
+
+impl SeriesCache {
+    const KEEP: std::time::Duration = std::time::Duration::from_secs(120);
+
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<(String, std::time::Instant, SeriesList)>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn recent(&self, url: &str) -> Option<SeriesList> {
+        let slot = self.slot();
+        let (from, at, series) = slot.as_ref()?;
+        (from == url && at.elapsed() < Self::KEEP).then(|| series.clone())
+    }
+
+    pub fn store(&self, url: &str, series: SeriesList) {
+        *self.slot() = Some((url.to_string(), std::time::Instant::now(), series));
+    }
+
+    /// Call when AniVault changes something in Sonarr.
+    pub fn clear(&self) {
+        *self.slot() = None;
+    }
 }
 
 impl EngineState {
@@ -136,6 +177,9 @@ pub async fn initialize_engine_at(
         problems: Default::default(),
         sync_lock: Default::default(),
         synopsis_tried: Default::default(),
+        sonarr_series: Default::default(),
+        queue_places: Default::default(),
+        corrections: Default::default(),
     })
 }
 

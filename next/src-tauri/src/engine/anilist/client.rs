@@ -355,6 +355,20 @@ mutation ($mediaId: Int, $progress: Int) {
         Ok(())
     }
 
+    /// The signed-in user's own list entry for a show, if there is one.
+    pub async fn fetch_list_entry(&self, anime_id: i64) -> anyhow::Result<Option<MediaListEntry>> {
+        let raw: Value = self
+            .query(
+                "query ($id: Int) { Media(id: $id, type: ANIME) { mediaListEntry { status score(format: POINT_100) progress updatedAt notes } } }",
+                serde_json::json!({ "id": anime_id }),
+            )
+            .await?;
+        let entry = raw
+            .pointer("/data/Media/mediaListEntry")
+            .ok_or_else(|| anyhow::anyhow!("AniList didn't return the list entry of anime {anime_id}"))?;
+        Ok(serde_json::from_value(entry.clone())?)
+    }
+
     /// Push list status, episode progress and score. `status` is a local status
     /// string (watching/completed/...); unknown/unlisted maps to null so only
     /// progress is written. `score` is 0-100 (the POINT_100 scale imports use)

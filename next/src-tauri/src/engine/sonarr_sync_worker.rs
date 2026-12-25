@@ -28,7 +28,7 @@ pub fn sync_due(interval_minutes: i64, last_run: Option<i64>, now: i64) -> bool 
     }
 }
 
-async fn read_i64(state: &EngineState, key: &str) -> Option<i64> {
+pub(crate) async fn read_i64(state: &EngineState, key: &str) -> Option<i64> {
     let raw = state.storage.get_setting(key).await.ok().flatten()?;
     serde_json::from_str::<i64>(&raw).ok()
 }

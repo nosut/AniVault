@@ -2,9 +2,9 @@
   import ErrorNotice from './ErrorNotice.svelte';
   import { explainError, explainScanErrors, type ExplainedError } from './errors';
   import { playFile, showInFolder, openLink } from './notify';
-  import { activateOnKey } from './a11y';
+  import { activateOnKey, singleClick } from './a11y';
   import { createEventDispatcher } from 'svelte';
-  import { fetchAnimeDetail, getSonarrAvailability, updateListEntry, deleteAnime, getEpisodeFiles, getSeriesDiskSize, getAnimeRelations, getNextAiring, rescanAnimeFiles, repairAnimeFileMappings, pickFolder, mapFolderToAnime, unmapKnownFiles, type AnimeDetail, type SonarrAvailability, getSonarrCoverageFor, unignoreSonarrCoverage, type CoverageRow, type FileIndexEntry, type LibraryScanReport, type RelationEntry, type NextAiring, type EngineEvent } from './api';
+  import { fetchAnimeDetail, getSonarrAvailability, updateListEntry, deleteAnime, getEpisodeFiles, getSeriesDiskSize, getAnimeRelations, getNextAiring, rescanAnimeFiles, repairAnimeFileMappings, pickFolder, mapFolderToAnime, unmapKnownFiles, restoreUnmappedFiles, type AnimeDetail, type SonarrAvailability, getSonarrCoverageFor, unignoreSonarrCoverage, type CoverageRow, type FileIndexEntry, type LibraryScanReport, type RelationEntry, type NextAiring, type EngineEvent } from './api';
   import { formatBytes } from './fileSize';
   import EpisodeGrid from './EpisodeGrid.svelte';
   import { buildEpisodeTiles, continueLabel, continueTarget, fileName, neighbours, stateLabel, type EpisodeTile } from './episodePlayback';
@@ -211,6 +211,24 @@
   function applySonarrSynced(evs: EngineEvent[]) {
     if (detail && evs?.some((e) => 'SonarrSynced' in e)) void loadSonarr();
   }
+  $: applyListChanged(events);
+  function applyListChanged(evs: EngineEvent[]) {
+    if (detail && evs?.some((e) => 'ListChanged' in e)) void refreshEntry();
+  }
+  // Refresh the list entry in place, leaving edits that aren't saved yet.
+  async function refreshEntry() {
+    const id = animeId;
+    try {
+      const fresh = await fetchAnimeDetail(id);
+      if (id !== animeId || !detail) return;
+      const edited = draftProgress !== (detail.watched_episodes ?? 0)
+        || draftStatus !== (detail.list_status ?? '') || draftScore !== (detail.score ?? 0);
+      detail = fresh;
+      if (!edited) setDraftsFromDetail(fresh);
+    } catch {
+      // The page still shows what it had; the next change tries again.
+    }
+  }
   function applyProgressEvents(evs: EngineEvent[]) {
     if (!detail || !evs || evs.length === 0) return;
     for (const ev of evs) {
@@ -415,12 +433,32 @@
     }
   }
 
+  // What the last "Unmap all" took off, so it can be put back.
+  let unmappedFiles: FileIndexEntry[] = [];
+  let restoringFiles = false;
+
+  async function undoUnmapAll() {
+    if (restoringFiles) return;
+    restoringFiles = true;
+    try {
+      await restoreUnmappedFiles(unmappedFiles);
+      unmappedFiles = [];
+      episodeFiles = await getEpisodeFiles(animeId);
+    } catch (e) {
+      fileActionError = { ...explainError("The files couldn't be put back.", e), retry: undoUnmapAll };
+    } finally {
+      restoringFiles = false;
+    }
+  }
+
   async function handleUnmapAll() {
     if (unmappingAll || episodeFiles.length === 0) return;
     unmappingAll = true;
     try {
-      await unmapKnownFiles(episodeFiles.map((f) => f.file_path));
+      const files = episodeFiles;
+      await unmapKnownFiles(files.map((f) => f.file_path));
       episodeFiles = [];
+      unmappedFiles = files;
     } catch (e) {
       fileActionError = { ...explainError("This show's files couldn't be unmapped.", e), retry: handleUnmapAll };
     } finally {
@@ -567,7 +605,7 @@
     {#if confirmingDelete}
       <div class="delete-confirm-group">
         <span class="delete-note">{REMOVAL_NOTE}</span>
-        <button class="delete-btn" type="button" on:click={handleDelete} disabled={deleting} aria-label="Confirm delete from library">
+        <button class="delete-btn" type="button" on:click={singleClick(handleDelete)} disabled={deleting} aria-label="Confirm delete from library">
           {deleting ? 'Deleting…' : 'Confirm delete?'}
         </button>
         <button class="cancel-btn" type="button" on:click={cancelDelete} disabled={deleting}>Cancel</button>
@@ -909,6 +947,12 @@
               </button>
               <span class="map-folder-hint">Pick this show's series or season folder to map its files here.</span>
             </div>
+            {#if unmappedFiles.length > 0}
+              <p class="success-msg" role="status">
+                {unmappedFiles.length} file{unmappedFiles.length === 1 ? '' : 's'} unmapped. Scans will leave {unmappedFiles.length === 1 ? 'it' : 'them'} alone.
+                <button class="action-btn small" on:click={undoUnmapAll} disabled={restoringFiles}>{restoringFiles ? 'Restoring…' : 'Undo'}</button>
+              </p>
+            {/if}
             {#if mapFolderMsg}
               <p class="success-msg">{mapFolderMsg}</p>
             {/if}

@@ -25,7 +25,9 @@ vi.mock('./api', () => ({
 }));
 
 import { confirmIdentification, getTrackingStatus, openEpisodeFile } from './api';
-import { resetPlaybackForTests } from './playback';
+import { get } from 'svelte/store';
+import { correction } from './nowTracking';
+import { resetPlaybackForTests, trackingStatus } from './playback';
 import { getPref, resetPrefs, setPref } from './prefs';
 import NowPlaying from './NowPlaying.svelte';
 
@@ -118,5 +120,17 @@ describe('NowPlaying card', () => {
     el.querySelector<HTMLButtonElement>('.confirm-btn')!.click();
     await settle();
     expect(confirmIdentification).toHaveBeenCalledWith('Movie.mkv', 9, 0);
+  });
+
+  it('offers Not this show? while something identified plays, and only then', async () => {
+    vi.mocked(getTrackingStatus).mockResolvedValue({ active: true, watching: { player_name: 'mpv', file_path: 'D:/x - 03.mkv', window_title: null, episode_guess: 3, anime_id: 7 } });
+    const el = render();
+    await settle();
+    [...el.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent!.includes('Not this show?'))!.click();
+    expect(get(correction)).toEqual({ files: [{ file: 'D:/x - 03.mkv', episode: 3, secs: 0 }], insteadOf: { animeId: 7, title: 'Frieren' } });
+    correction.set(null);
+    trackingStatus.set({ active: true, watching: null });
+    flushSync();
+    expect(el.textContent).not.toContain('Not this show?');
   });
 });

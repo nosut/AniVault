@@ -44,6 +44,7 @@ pub async fn run_auto_scan(state: &EngineState) {
                 indexed: r.indexed,
                 removed: r.removed,
             });
+            crate::engine::new_episodes::announce(state, &r.new_files).await;
         }
     }
 }
@@ -267,6 +268,7 @@ pub fn spawn_library_watcher(state: &EngineState) -> tauri::async_runtime::JoinH
                                     indexed: r.indexed,
                                     removed: r.removed,
                                 });
+                                crate::engine::new_episodes::announce(&state, &r.new_files).await;
                             }
                             Ok(_) => {}
                             // The hourly scan retries these folders and reports

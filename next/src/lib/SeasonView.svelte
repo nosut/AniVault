@@ -4,7 +4,7 @@
   import { getPref, setPref } from './prefs';
   import { onMount } from 'svelte';
   import { createEventDispatcher } from 'svelte';
-  import { getSeasonAnime, getFutureAnime, getLibraryIds, updateListEntry, importAnilistAnime, diffSeason, FUTURE_SEASON_KEY, type SeasonAnimeEntry, type FutureAnimeEntry } from './api';
+  import { getSeasonAnime, getFutureAnime, getLibraryIds, importAnilistAnime, diffSeason, FUTURE_SEASON_KEY, type SeasonAnimeEntry, type FutureAnimeEntry } from './api';
   import { futureLabel, getCurrentSeason, seasonOffset } from './seasonUi';
   import { partitionNew } from './seasonNew';
   import { ChevronLeft, ChevronRight } from 'lucide-svelte';
@@ -68,19 +68,20 @@
     const key = future ? FUTURE_SEASON_KEY : season;
     const keyYear = future ? 0 : year;
     const record = genre === '';
-    let loaded = false;
+    let found: (SeasonAnimeEntry | FutureAnimeEntry)[] | null = null;
     try {
-      entries = future
+      found = future
         ? await getFutureAnime(genre || undefined)
         : await getSeasonAnime(season, year, genre || undefined);
-      loaded = true;
+      // Another season may have been asked for since; its rows win.
+      if (generation === loadGeneration) entries = found;
     }
-    catch(e) { error = explainError("This season's shows couldn't be loaded.", e); }
-    finally { loading = false; }
+    catch(e) { if (generation === loadGeneration) error = explainError("This season's shows couldn't be loaded.", e); }
+    finally { if (generation === loadGeneration) loading = false; }
     // Not awaited: the diff is a convenience layered on top of the grid and
     // must never make a slow or lock-contended diff_season call keep the
     // skeleton up. The band fills in a moment after the grid renders.
-    if (loaded) markSeasonSeen(generation, key, keyYear, record, entries.map((e) => e.id));
+    if (found) markSeasonSeen(generation, key, keyYear, record, found.map((e) => e.id));
   }
 
   // Best-effort: a failed diff means no band, never a failed page. The grid is
@@ -102,6 +103,11 @@
 
   $: ({ fresh: freshEntries, rest: restEntries } = partitionNew(entries, newIds));
 
+  // The page stays mounted, so look again each time it is shown: shows get
+  // added elsewhere meanwhile, and must not be offered here.
+  export let active = true;
+  $: if (active) void loadLibraryIds();
+
   async function loadLibraryIds() {
     try {
       libraryIds = new Set(await getLibraryIds());
@@ -113,11 +119,9 @@
   async function handleAddToList(animeId: number, title: string) {
     addError = null;
     try {
-      // Import the anime locally first — list_entry has a foreign key to the
-      // anime table, so adding a show straight from AniList would otherwise fail.
+      // Queues the AniList push too, and leaves a show that is already in the
+      // library as it is.
       await importAnilistAnime(animeId, 'plan_to_watch');
-      // updateListEntry also queues the AniList push with this status.
-      await updateListEntry(animeId, { status: 'plan_to_watch' });
       libraryIds.add(animeId);
       libraryIds = new Set(libraryIds);
     } catch(e) {
@@ -178,7 +182,7 @@
   $: saveGenre(genre);
 
   async function loadAll() {
-    await Promise.all([load(), loadLibraryIds()]);
+    await load();
   }
   onMount(() => { loadAll(); });
 </script>

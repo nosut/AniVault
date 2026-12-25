@@ -28,6 +28,7 @@ function weekly(animeId: number, title: string, firstEp: number): CalendarEntry[
 }
 
 vi.mock('./api', () => ({
+  getDownloadQueue: vi.fn(async () => []),
   getCalendar: vi.fn(async () => weekly(1, 'Alpha Show', 3)),
   getLibraryStats: vi.fn(async () => ({
     total: 1, watching: 1, completed: 0, on_hold: 0, dropped: 0, plan_to_watch: 0,

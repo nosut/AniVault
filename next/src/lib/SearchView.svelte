@@ -4,7 +4,7 @@
   import { activateOnKey } from './a11y';
   import { onMount } from 'svelte';
   import { createEventDispatcher } from 'svelte';
-  import { searchAnime, getLibraryIds, updateListEntry, importAnilistAnime, type SeasonAnimeEntry } from './api';
+  import { searchAnime, getLibraryIds, importAnilistAnime, type SeasonAnimeEntry } from './api';
 
   const dispatch = createEventDispatcher<{ select: { anime_id: number } }>();
 
@@ -18,12 +18,19 @@
   let addError: (ExplainedError & { retry: () => void }) | null = null;
   let libraryIds = new Set<number>();
 
+  // Only the latest search may show its results.
+  let searchSeq = 0;
+
   async function load() {
     if (!query.trim()) return;
+    const seq = ++searchSeq;
     loading = true; error = null; hasSearched = true;
-    try { entries = await searchAnime(query.trim()); }
-    catch(e) { error = explainError("The search didn't go through.", e); }
-    finally { loading = false; }
+    try {
+      const found = await searchAnime(query.trim());
+      if (seq === searchSeq) entries = found;
+    }
+    catch(e) { if (seq === searchSeq) error = explainError("The search didn't go through.", e); }
+    finally { if (seq === searchSeq) loading = false; }
   }
 
   async function loadLibraryIds() {
@@ -35,11 +42,9 @@
   async function handleAddToList(animeId: number, title: string) {
     addError = null;
     try {
-      // Import the anime locally first — list_entry has a foreign key to the
-      // anime table, so adding a show straight from AniList would otherwise fail.
+      // Queues the AniList push too, and leaves a show that is already in the
+      // library as it is.
       await importAnilistAnime(animeId, 'plan_to_watch');
-      // updateListEntry also queues the AniList push with this status.
-      await updateListEntry(animeId, { status: 'plan_to_watch' });
       libraryIds.add(animeId);
       libraryIds = new Set(libraryIds);
     } catch(e) {

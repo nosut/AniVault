@@ -7,6 +7,9 @@ pub struct ImportReport {
     pub imported: u64,
     pub merged: u64,
     pub skipped: u64,
+    /// AniList ids of shows not in the library that weren't added.
+    #[serde(skip)]
+    pub left_out: Vec<i64>,
 }
 
 /// Give anime that AniList has no English title for a readable display title:
@@ -164,7 +167,8 @@ pub async fn backfill_anime_meta(
 ///
 /// Compares `anilist_updated_at` against the greater of `local_updated` and
 /// `remote_updated`. Returns `true` if the entry was merged (AniList won),
-/// `false` if skipped (local data is newer or equal).
+/// `false` if skipped (local data is newer or equal, or has a change that
+/// hasn't reached AniList yet, which a newer edit there must not undo).
 pub async fn merge_entry(
     storage: &Storage,
     anime_id: i64,
@@ -174,13 +178,27 @@ pub async fn merge_entry(
     notes: &str,
     anilist_updated_at: i64,
 ) -> anyhow::Result<bool> {
+    if storage.has_sync_rows(anime_id, "anilist").await? {
+        return Ok(false);
+    }
     let local = storage.get_list_entry_full(anime_id).await?;
     let local_updated = local.as_ref().map(|e| e.local_updated).unwrap_or(0);
     let remote_updated = local.as_ref().and_then(|e| e.remote_updated).unwrap_or(0);
     let local_max = local_updated.max(remote_updated);
 
+    // Progress made without an account never reached AniList, so a newer edit
+    // there (a score, say) knows nothing of it.
+    let not_compared = remote_updated == crate::engine::storage::NOT_COMPARED;
+    let watched = local.as_ref().map_or(0, |e| e.watched_episodes);
+    if not_compared && progress.unwrap_or(0) < watched {
+        return Ok(false);
+    }
+
     // If local entry exists and is newer or equal, skip.
     if anilist_updated_at <= local_max && local.is_some() {
+        if progress == Some(watched) {
+            storage.mark_compared(anime_id).await?;
+        }
         return Ok(false);
     }
 
@@ -207,15 +225,38 @@ pub async fn merge_entry(
 
 /// Fetch the authenticated user's full AniList library and merge it into local
 /// storage using most-recent-wins semantics.
-pub async fn import_library(
+pub async fn import_library(client: &AniListClient, storage: &Storage) -> anyhow::Result<ImportReport> {
+    import_library_except(client, storage, Unlisted::Add).await
+}
+
+/// What an import does with shows on AniList that aren't in the library.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unlisted {
+    Add,
+    AddUnlessRemoved,
+    LeaveOut,
+}
+
+pub const REMOVED_SHOWS_KEY: &str = "anilist.removed_shows";
+
+/// Shows the user removed, which the automatic check leaves out.
+pub async fn removed_shows(storage: &Storage) -> anyhow::Result<std::collections::HashSet<i64>> {
+    let raw = storage.get_setting(REMOVED_SHOWS_KEY).await?;
+    Ok(raw.and_then(|r| serde_json::from_str(&r).ok()).unwrap_or_default())
+}
+
+/// [`import_library`] with a say in which shows it adds.
+pub async fn import_library_except(
     client: &AniListClient,
     storage: &Storage,
+    unlisted: Unlisted,
 ) -> anyhow::Result<ImportReport> {
     let raw: MediaListCollectionRaw = client.fetch_user_list(None).await?;
     let mut report = ImportReport {
         imported: 0,
         merged: 0,
         skipped: 0,
+        left_out: Vec::new(),
     };
 
     // An empty list still arrives as a collection with no entries; no
@@ -232,6 +273,16 @@ pub async fn import_library(
                 Some(m) => m,
                 None => continue,
             };
+            let leave_out = match unlisted {
+                Unlisted::Add => false,
+                // Asked for each show, as one can be removed while this runs.
+                Unlisted::AddUnlessRemoved => removed_shows(storage).await?.contains(&media.id),
+                Unlisted::LeaveOut => true,
+            };
+            if leave_out && storage.get_list_entry(media.id).await?.is_none() {
+                report.left_out.push(media.id);
+                continue;
+            }
 
             let titles_json = serde_json::json!({
                 "romaji": media.title.as_ref().and_then(|t| t.romaji.as_deref()).unwrap_or(""),

@@ -1,15 +1,18 @@
 <script lang="ts">
+  import { singleClick } from './a11y';
   import { onMount, onDestroy } from 'svelte';
   import { getPref, setPref } from './prefs';
   import { AUTO_OPEN_KEY } from './playback';
   import { getEngineStatus, getLaunchOnStartup, getStartInTray, setStartInTray, getSetting, setLaunchOnStartup, setSetting, setTrackingEnabled, type EngineStatus, connectSonarr, disconnectSonarr, getSonarrStatus, importSonarrSeries, testSonarrConnection, type SonarrStatus, type SonarrImportReport, getLibraryFolders, setLibraryFolders, scanLibraryFolders, type LibraryScanReport, type EngineEvent } from './api';
   import {
     discoverV1Data, previewMigration, runMigration,
-    backupDatabase, restoreDatabase, exportDatabaseToFile, importDatabaseFromFile,
+    backupDatabase, exportDatabaseToFile, importDatabaseFromFile,
     type V1DataPaths, type MigrationReport,
   } from './api';
   import { getVersion } from '@tauri-apps/api/app';
   import { X } from 'lucide-svelte';
+  import AniListAutoPull from './AniListAutoPull.svelte';
+  import SettingToggle from './SettingToggle.svelte';
   import AniListConnect from './AniListConnect.svelte';
   import SyncStatus from './SyncStatus.svelte';
   import FileManager from './FileManager.svelte';
@@ -18,7 +21,8 @@
   import { loadStartPage, saveStartPage, START_PAGE_OPTIONS } from './startPage';
   import { selectedWantedTags, toggleWantedTag, wantedTagRows, type WantedTagRow } from './sonarrUi';
   import { CLEANUP_FILES_KEY, CLEANUP_RESUME_KEY, CLEANUP_SONARR_KEY, CLEANUP_STATUSES_KEY, CLEANUP_STATUS_OPTIONS, DEFAULT_CLEANUP_SETTINGS, loadCleanupSettings, type CleanupSettings } from './dropCleanup';
-  import { listSonarrTags } from './api';
+  import { listSonarrTags, pickFolder } from './api';
+  import RestoreBackup from './RestoreBackup.svelte';
   import ErrorNotice from './ErrorNotice.svelte';
   import { explainError, explainScanErrors, type ExplainedError } from './errors';
 
@@ -184,10 +188,6 @@
   let migrationBackupPath: string | null = null;
   let migrationBackupError: ActionError | null = null;
 
-  let migrationRestorePath: string = '';
-  let migrationRestoring = false;
-  let migrationRestoreResult: string | null = null;
-  let migrationRestoreError: ActionError | null = null;
 
   let migrationExporting = false;
   let migrationExportedPath: string | null = null;
@@ -503,6 +503,18 @@
     finally { libraryFoldersLoading = false; }
   }
 
+  async function handleBrowseFolder() {
+    try {
+      const picked = await pickFolder();
+      if (!picked) return;
+      libraryFoldersInput = picked;
+    } catch (e) {
+      libraryFoldersError = fail("The folder picker couldn't be opened.", e, handleBrowseFolder);
+      return;
+    }
+    await handleAddFolder();
+  }
+
   async function handleAddFolder() {
     if (!libraryFoldersInput.trim()) return;
     libraryFoldersError = null;
@@ -557,19 +569,13 @@
     finally { migrationRunning = false; }
   }
 
+  let restoreList: RestoreBackup | undefined;
+
   async function handleBackup() {
     migrationBackingUp = true; migrationBackupError = null;
-    try { migrationBackupPath = await backupDatabase(); }
+    try { migrationBackupPath = await backupDatabase(); void restoreList?.refresh(); }
     catch (e) { migrationBackupError = fail("The backup couldn't be made.", e, handleBackup); }
     finally { migrationBackingUp = false; }
-  }
-
-  async function handleRestore() {
-    if (!migrationRestorePath.trim()) return;
-    migrationRestoring = true; migrationRestoreError = null; migrationRestoreResult = null;
-    try { migrationRestoreResult = await restoreDatabase(migrationRestorePath); }
-    catch (e) { migrationRestoreError = fail("The backup couldn't be restored.", e, handleRestore); }
-    finally { migrationRestoring = false; }
   }
 
   async function handleExport() {
@@ -720,6 +726,16 @@
             </div>
             <p class="hint">Automatically detect and record playback progress.</p>
           {/if}
+          <SettingToggle
+            key="ask_to_add_enabled"
+            label="Ask before adding a show that isn't in your library"
+            hint="When you play a show that isn't in your library, AniVault asks whether to add it. Turned off, a show it already knows is added without asking, and any other is ignored."
+          />
+          <SettingToggle
+            key="new_episode_notification_enabled"
+            label="Windows notification when a new episode is ready"
+            hint="Sent when the next episode of a show you're watching appears in your library folders."
+          />
 
           <!-- These two toggles must stay reachable regardless of tracking-status
                load state (loading/error) — the Up Next prompt itself fires
@@ -791,6 +807,7 @@
             <div class="form-actions" style="margin-top: 0.75rem;">
               <input class="form-input" type="text" bind:value={libraryFoldersInput} placeholder="C:\Users\...\Anime" on:keydown={(e) => e.key === 'Enter' && handleAddFolder()} />
               <button class="action-btn" on:click={handleAddFolder} disabled={!libraryFoldersInput.trim()}>Add</button>
+              <button class="action-btn outline" on:click={handleBrowseFolder}>Browse…</button>
             </div>
 
             <div class="form-actions" style="margin-top: 0.5rem;">
@@ -874,6 +891,7 @@
       <div id="panel-anilist" role="tabpanel" class="panel">
         <div class="anilist-grid">
           <AniListConnect />
+          <AniListAutoPull />
           <SyncStatus />
         </div>
       </div>
@@ -978,7 +996,7 @@
               <button
                 type="button"
                 class="action-btn danger"
-                on:click={confirmingDisconnect ? handleDisconnectSonarr : armDisconnect}
+                on:click={confirmingDisconnect ? singleClick(handleDisconnectSonarr) : armDisconnect}
                 disabled={sonarrConnecting}
               >
                 {confirmingDisconnect ? 'Disconnect and forget show mappings?' : 'Disconnect'}
@@ -1202,21 +1220,7 @@
             <p class="success-msg">Backup created: {migrationBackupPath}</p>
           {/if}
 
-          <div class="form-group" style="margin-top: 1rem;">
-            <label class="form-label" for="migration-restore">Restore from backup path</label>
-            <input id="migration-restore" class="form-input" type="text" bind:value={migrationRestorePath} placeholder="Path to backup file" />
-          </div>
-          <div class="form-actions">
-            <button class="action-btn danger" on:click={handleRestore} disabled={migrationRestoring || !migrationRestorePath.trim()}>
-              {migrationRestoring ? 'Restoring…' : 'Restore (requires restart)'}
-            </button>
-          </div>
-          {#if migrationRestoreError}
-            <ErrorNotice compact {...migrationRestoreError} on:dismiss={() => (migrationRestoreError = null)} />
-          {/if}
-          {#if migrationRestoreResult}
-            <p class="success-msg">{migrationRestoreResult}</p>
-          {/if}
+          <RestoreBackup bind:this={restoreList} />
         </section>
 
         <!-- 5. Export / Import -->

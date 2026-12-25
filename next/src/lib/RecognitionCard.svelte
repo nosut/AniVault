@@ -1,6 +1,7 @@
 <script lang="ts">
   import ErrorNotice from './ErrorNotice.svelte';
   import { explainError, type ExplainedError } from './errors';
+  import { correction } from './nowTracking';
   import { confirmIdentification, type MatchCandidate, type EngineEvent } from './api';
 
   export let events: EngineEvent[] = [];
@@ -30,17 +31,19 @@
     }
   }
 
-  async function confirm(animeId: number, episode: number) {
+  async function confirm(animeId: number, title: string) {
+    // 0 is "unknown": the backend works it out, or says why it can't.
+    const episode = episodeGuess ?? 0;
     if (!filePath || loading) return;
     loading = true;
     error = null;
     try {
       await confirmIdentification(filePath, animeId, episode);
       candidates = [];
-      confirmed = `Confirmed: anime ${animeId} episode ${episode}`;
+      confirmed = episode > 0 ? `Tracking ${title}, episode ${episode}` : `Tracking ${title}`;
       onConfirmed();
     } catch (e) {
-      error = { ...explainError("That episode couldn't be confirmed.", e), retry: () => confirm(animeId, episode) };
+      error = { ...explainError("That episode couldn't be confirmed.", e), retry: () => confirm(animeId, title) };
     } finally {
       loading = false;
     }
@@ -69,19 +72,24 @@
             <button
               class="rc-confirm"
               type="button"
-              on:click={() => confirm(candidate.anime_id, episodeGuess ?? 1)}
+              on:click={() => confirm(candidate.anime_id, candidate.title)}
               disabled={loading}
             >
-              Confirm ep {episodeGuess ?? 1}
+              {episodeGuess ? `Confirm ep ${episodeGuess}` : 'Confirm'}
             </button>
           </li>
         {/each}
       </ul>
+      <button type="button" class="rc-other" on:click={() => filePath && correction.set({ files: [{ file: filePath, episode: episodeGuess ?? 0, secs: 0 }], insteadOf: null })}>
+        Choose show and episode…
+      </button>
     {/if}
   </section>
 {/if}
 
 <style>
+  .rc-other { justify-self: start; align-self: flex-start; border: 0; padding: 0; background: none; color: var(--color-accent); font: inherit; font-size: 0.78rem; cursor: pointer; }
+  .rc-other:hover { text-decoration: underline; }
   .recognition-card {
     border: 1px solid rgba(255, 193, 100, 0.25);
     border-radius: var(--radius-card);

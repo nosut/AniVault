@@ -14,3 +14,13 @@ export function activateOnKey(activate: () => void): (event: KeyboardEvent) => v
     }
   };
 }
+
+/**
+ * Click handler for a confirm button that appears where the first click
+ * landed: the second half of a double-click is not a confirmation.
+ */
+export function singleClick(act: () => void): (event: MouseEvent) => void {
+  return (event) => {
+    if (event.detail <= 1) act();
+  };
+}

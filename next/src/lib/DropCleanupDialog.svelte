@@ -37,6 +37,9 @@
     loading = true;
     shown = false;
     loadError = null;
+    // If this load fails, nothing from the previous request may be left to apply.
+    items = [];
+    sonarrError = null;
     failures = null;
     finished = false;
     // The next queued prompt reuses this component; start it from the defaults.
@@ -60,7 +63,7 @@
       // removal still asks when Sonarr couldn't be checked, since the series
       // may keep downloading once the show is gone.
       // An explicit Clean up always answers, even if only to say there's nothing.
-      if (items.length === 0 && req.kind !== 'cleanup' && !(req.kind === 'remove' && sonarrError)) finish(true);
+      if (items.length === 0 && req.kind !== 'cleanup' && !(req.kind === 'remove' && (sonarrError || req.alwaysAsk))) finish(true);
       else shown = true;
     } catch (e) {
       if (req === loadedFor) {
@@ -139,7 +142,7 @@
 {#if !loading && shown}
   <PromptDialog
     {eyebrow}
-    heading={removing ? `Clean up before removing ${heading}?` : `Clean up ${heading}?`}
+    heading={!removing ? `Clean up ${heading}?` : items.length > 0 ? `Clean up before removing ${heading}?` : `Remove ${heading} from your library?`}
     {busy}
     on:close={() => finish(false)}
   >
@@ -166,7 +169,7 @@
       </div>
     {:else}
       {#if removing}
-        <p class="hint">{REMOVAL_NOTE}</p>
+        <p class="hint">Progress, score and history in AniVault are deleted. {REMOVAL_NOTE}</p>
       {/if}
       {#if manual}
         <p class="hint">{named.length === 1 ? 'The show stays' : 'The shows stay'} in your library with {named.length === 1 ? 'its' : 'their'} progress, score and history.</p>

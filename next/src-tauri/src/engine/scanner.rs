@@ -9,6 +9,8 @@ use windows::core::PWSTR;
 use windows::Win32::System::ProcessStatus::K32EnumProcesses;
 use windows::Win32::System::Threading::OpenProcess;
 use windows::Win32::System::Threading::QueryFullProcessImageNameW;
+use windows::Win32::System::Threading::PROCESS_NAME_FORMAT;
+use windows::Win32::System::Threading::PROCESS_NAME_NATIVE;
 use windows::Win32::System::Threading::PROCESS_NAME_WIN32;
 use windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
 use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
@@ -266,6 +268,17 @@ where
     }
 }
 
+/// Full path of a process's program, in the given format.
+///
+/// # Safety
+/// `handle` must be a valid process handle with limited query rights.
+unsafe fn image_path(handle: HANDLE, format: PROCESS_NAME_FORMAT, buf: &mut [u16]) -> Option<String> {
+    let mut len = buf.len() as u32;
+    QueryFullProcessImageNameW(handle, format, PWSTR(buf.as_mut_ptr()), &mut len).ok()?;
+    let len = (len as usize).min(buf.len());
+    (len > 0).then(|| String::from_utf16_lossy(&buf[..len]))
+}
+
 pub fn scan_active_players(config: &ScannerConfig) -> PlayerScan {
     let known = known_process_names(config);
     if known.is_empty() {
@@ -308,19 +321,11 @@ pub fn scan_active_players(config: &ScannerConfig) -> PlayerScan {
             continue;
         };
 
-        let mut len = exe_path.len() as u32;
-        // SAFETY: handle is a valid process handle; `len` holds the buffer size in chars.
-        let queried = unsafe {
-            QueryFullProcessImageNameW(
-                handle,
-                PROCESS_NAME_WIN32,
-                PWSTR(exe_path.as_mut_ptr()),
-                &mut len,
-            )
-        };
-        if queried.is_ok() && len != 0 {
-            let len = (len as usize).min(exe_path.len());
-            let name = String::from_utf16_lossy(&exe_path[..len]);
+        // The native form ("\Device\HarddiskVolume3\...") ends in the same file
+        // name and is far cheaper to ask for than the drive-letter one, which
+        // every process on the PC would otherwise be asked for on every scan.
+        // SAFETY: handle is a valid process handle opened above.
+        if let Some(name) = unsafe { image_path(handle, PROCESS_NAME_NATIVE, &mut exe_path) } {
             let name_lower = name.to_lowercase();
             for player in &config.known_players {
                 let process_lower = player.process_name.to_lowercase();
@@ -334,9 +339,11 @@ pub fn scan_active_players(config: &ScannerConfig) -> PlayerScan {
                         media_path_from_command_line(&line, window_title.as_deref())
                     });
 
+                    // SAFETY: handle is a valid process handle opened above.
+                    let own_path = || unsafe { image_path(handle, PROCESS_NAME_WIN32, &mut exe_path) };
                     results.push(ScanResult {
                         player_name: player.process_name.clone(),
-                        file_path: media_path.or_else(|| window_title.clone()).or(Some(name)),
+                        file_path: media_path.or_else(|| window_title.clone()).or_else(own_path),
                         window_title,
                         detected_at_unix: unix_now(),
                     });

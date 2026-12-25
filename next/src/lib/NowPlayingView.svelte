@@ -7,6 +7,7 @@
   import ErrorNotice from './ErrorNotice.svelte';
   import { formatBytes } from './fileSize';
   import { playFile, showInFolder } from './notify';
+  import { askWhichShow } from './nowTracking';
   import { getSeriesDiskSize } from './api';
   import { buildEpisodeTiles, continueTarget, fileName, playbackControls, type EpisodeTile } from './episodePlayback';
   import {
@@ -153,6 +154,9 @@
               <button type="button" class="btn" on:click={() => showInFolder(any.file_path)}><FolderOpen size={14} /> Open folder</button>
             {/if}
           {/if}
+          {#if playing != null}
+            <button type="button" class="btn" on:click={() => show && askWhichShow($trackingStatus, { animeId: show.animeId, title: showTitle(show.detail) })}>Not this show?</button>
+          {/if}
         </div>
       </div>
     </section>
@@ -183,7 +187,7 @@
         <h3>Series</h3>
         <dl class="kv">
           <div><dt>List status</dt><dd>{formatStatus(show.detail.list_status)}</dd></div>
-          <div><dt>Score</dt><dd>{show.detail.score != null ? `${show.detail.score} / 10` : '—'}</dd></div>
+          <div><dt>Score</dt><dd>{show.detail.score != null ? `${show.detail.score} / 100` : '—'}</dd></div>
           <div><dt>Files</dt><dd>{filesOnDisk}{count ? ` of ${count}` : ''}{diskBytes ? ` · ${formatBytes(diskBytes)}` : ''}</dd></div>
         </dl>
         {#if show.detail.synopsis}

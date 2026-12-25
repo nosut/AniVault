@@ -401,3 +401,44 @@ async fn rematch_unmapped_does_not_rewrite_an_existing_automatic_mapping() {
         Some(1)
     );
 }
+
+/// One library folder holding `Target Show - 01.mkv`, scanned and matched.
+async fn scanned_target(tag: &str) -> (anivault_core::engine::runtime::EngineState, PathBuf, String) {
+    let state = fresh_test_state().await;
+    state.storage.insert_minimal_anime(1, "Target Show").await.unwrap();
+    let dir = unique_temp_dir(tag);
+    let file = dir.join("Target Show - 01.mkv");
+    fs::write(&file, b"x").unwrap();
+    scan(&state, &dir).await;
+    let path = file.to_string_lossy().to_string();
+    assert_eq!(state.storage.get_file_index(&path).await.unwrap().unwrap().anime_id, Some(1));
+    (state, dir, path)
+}
+
+async fn scan(state: &anivault_core::engine::runtime::EngineState, dir: &std::path::Path) {
+    anivault_core::engine::library_scanner::scan_specific_dirs(&state.storage, &[dir.to_string_lossy().to_string()]).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unmapped_file_stays_unmapped_until_asked() {
+    let (state, dir, path) = scanned_target("unmap_sticks").await;
+    state.storage.unmap_file_indexes(&[path.clone()]).await.unwrap();
+    scan(&state, &dir).await;
+    assert_eq!(state.storage.get_file_index(&path).await.unwrap().unwrap().anime_id, None);
+    assert!(state.storage.unmatched_files_under("").await.unwrap().is_empty());
+
+    anivault_core::commands::rematch_unmapped_files_inner(&state).await.unwrap();
+    assert_eq!(state.storage.get_file_index(&path).await.unwrap().unwrap().anime_id, Some(1));
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn files_of_a_deleted_show_match_again_when_it_returns() {
+    let (state, dir, path) = scanned_target("deleted_show").await;
+    state.storage.upsert_file_mappings(&[(path.clone(), 1, 1)], MappingSource::Manual, 1).await.unwrap();
+    state.storage.delete_anime(1).await.unwrap();
+    state.storage.insert_minimal_anime(1, "Target Show").await.unwrap();
+    scan(&state, &dir).await;
+    assert_eq!(state.storage.get_file_index(&path).await.unwrap().unwrap().anime_id, Some(1));
+    fs::remove_dir_all(&dir).ok();
+}

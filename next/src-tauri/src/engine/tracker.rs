@@ -75,6 +75,9 @@ fn close_session_silently(session: &mut Option<ActivePlayback>) {
 }
 
 pub(crate) async fn publish_playback_ended(state: &EngineState, ended: EndedPlayback) {
+    if crate::engine::now_tracking::was_replaced(state, ended.anime_id) {
+        return;
+    }
     if !passes_min_watch(ended.watched_secs, min_watch_minutes(state).await) {
         return;
     }
@@ -137,7 +140,13 @@ async fn process_tick(
     session: Option<&ActivePlayback>,
     now: i64,
 ) -> anyhow::Result<Option<SessionKey>> {
-    process_scan_result(state, result, |key| watched_long_enough(session, key, now)).await
+    // Recording puts an unlisted show on the list, so that waits for a yes.
+    // The session is the only show that can be recorded in this tick.
+    let ask = match session {
+        Some(s) => crate::engine::now_tracking::must_ask_first(state, s.key.anime_id).await,
+        None => false,
+    };
+    process_scan_result(state, result, |key| !ask && watched_long_enough(session, key, now)).await
 }
 
 pub async fn run_tracking_loop(
@@ -400,8 +409,9 @@ mod tests {
     async fn an_episode_counts_only_after_it_has_played_for_two_minutes() {
         let state = fresh_test_state().await;
         state.storage.insert_minimal_anime(1, "Cowboy Bebop").await.unwrap();
+        state.storage.upsert_list_entry_progress(1, "watching", 0, 1).await.unwrap();
         let mut session = None;
-        for (now, expected) in [(1000, None), (1119, None), (1120, Some(3))] {
+        for (now, expected) in [(1000, Some(0)), (1119, Some(0)), (1120, Some(3))] {
             let scan = ScanResult {
                 player_name: "mpv.exe".to_string(),
                 file_path: None,
@@ -413,6 +423,29 @@ mod tests {
             let progress = state.storage.get_list_entry(1).await.unwrap().map(|e| e.watched_episodes);
             assert_eq!(progress, expected, "{}s in", now - 1000);
         }
+    }
+
+    #[tokio::test]
+    async fn a_show_not_on_the_list_is_never_added_without_asking() {
+        let state = fresh_test_state().await;
+        state.storage.insert_minimal_anime(1, "Cowboy Bebop").await.unwrap();
+        let mut session = None;
+        let play = |now| ScanResult {
+            player_name: "mpv.exe".to_string(),
+            file_path: None,
+            window_title: Some("Cowboy Bebop - 03".to_string()),
+            detected_at_unix: now,
+        };
+        for now in [1000, 1200] {
+            let key = process_tick(&state, play(now), session.as_ref(), now).await.unwrap().unwrap();
+            advance_session(&mut session, Observation::Playing(key), now, GRACE_TICKS);
+        }
+        assert!(state.storage.get_list_entry(1).await.unwrap().is_none());
+
+        // With the question turned off, playing it adds it, as before.
+        set_setting_inner("ask_to_add_enabled", serde_json::json!(false), &state).await.unwrap();
+        process_tick(&state, play(1300), session.as_ref(), 1300).await.unwrap();
+        assert_eq!(state.storage.get_list_entry(1).await.unwrap().unwrap().watched_episodes, 3);
     }
 
     #[tokio::test]

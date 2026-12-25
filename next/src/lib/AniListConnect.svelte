@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { singleClick } from './a11y';
   import ErrorNotice from './ErrorNotice.svelte';
   import { explainError, errorCause, errorDetail, type ExplainedError } from './errors';
   import { onMount, onDestroy } from 'svelte';
@@ -204,7 +205,7 @@
         {loading ? 'Importing…' : 'Import Library'}
       </button>
       {#if confirmingDisconnect}
-        <button type="button" class="btn-disconnect" on:click={handleDisconnect}>Confirm disconnect?</button>
+        <button type="button" class="btn-disconnect" on:click={singleClick(handleDisconnect)}>Confirm disconnect?</button>
         <button type="button" class="btn-cancel" on:click={cancelDisconnect}>Cancel</button>
       {:else}
         <button type="button" class="btn-disconnect" on:click={armDisconnect} disabled={loading}>

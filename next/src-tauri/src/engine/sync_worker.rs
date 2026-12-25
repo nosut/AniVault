@@ -5,7 +5,7 @@ use crate::engine::anilist::auth::{load_token, mark_token_invalid, token_stored}
 use crate::engine::anilist::client::{AniListClient, AniListHttpError};
 use crate::engine::events::EngineEvent;
 use crate::engine::runtime::EngineState;
-use crate::engine::storage::{Storage, SYNC_BLOCKED_RETRY_COUNT};
+use crate::engine::storage::{Storage, NOT_COMPARED, SYNC_BLOCKED_RETRY_COUNT};
 
 /// Returns the backoff delay in seconds for a given retry count.
 ///
@@ -184,15 +184,23 @@ pub async fn drain_queue_with(state: &EngineState, client: &AniListClient) -> an
     }
 
     let mut any_success = false;
+    let mut adopted = false;
     for anime_id in order {
         // Taken before the live entry is read: every row up to here is covered by
         // this push, while a change made during it queues a later row that stays.
         let covered = state.storage.newest_sync_row(anime_id, "anilist").await?;
-        let push = resolve_sync_push(&state.storage, anime_id, latest_payload[&anime_id]).await?;
-        match client
-            .push_list_entry(anime_id, push.status.as_deref(), push.progress, push.score)
-            .await
-        {
+        let result = match compare_first(&state.storage, client, anime_id).await {
+            Ok(Compared::TookAniList) => {
+                adopted = true;
+                Ok(())
+            }
+            Ok(Compared::Send) => {
+                let push = resolve_sync_push(&state.storage, anime_id, latest_payload[&anime_id]).await?;
+                client.push_list_entry(anime_id, push.status.as_deref(), push.progress, push.score).await
+            }
+            Err(e) => Err(e),
+        };
+        match result {
             Ok(()) => {
                 any_success = true;
                 state
@@ -211,6 +219,10 @@ pub async fn drain_queue_with(state: &EngineState, client: &AniListClient) -> an
         }
     }
 
+    if adopted {
+        state.events.publish(EngineEvent::ListChanged {});
+    }
+
     // Record when a push last went through, for the Sync card.
     if any_success {
         let now = unix_now();
@@ -221,6 +233,50 @@ pub async fn drain_queue_with(state: &EngineState, client: &AniListClient) -> an
     }
 
     Ok(())
+}
+
+enum Compared {
+    /// The local entry goes to AniList.
+    Send,
+    /// AniList was further along, so its entry was taken over.
+    TookAniList,
+}
+
+/// Before the first push of an entry, look at what AniList has: a show added
+/// here may be on the user's AniList list already, and pushing "episode 0"
+/// would wipe its progress. Whichever side is further along wins.
+async fn compare_first(storage: &Storage, client: &AniListClient, anime_id: i64) -> anyhow::Result<Compared> {
+    let not_compared = |e: &crate::engine::storage::ListEntryFullRow| e.remote_updated == Some(NOT_COMPARED);
+    if !storage.get_list_entry_full(anime_id).await?.as_ref().is_some_and(not_compared) {
+        return Ok(Compared::Send);
+    }
+    let remote = client.fetch_list_entry(anime_id).await?;
+    // Read again: it may have changed during the request.
+    let Some(local) = storage.get_list_entry_full(anime_id).await? else { return Ok(Compared::Send) };
+    let Some(remote) = remote else {
+        storage.mark_compared(anime_id).await?;
+        return Ok(Compared::Send);
+    };
+    let progress = remote.progress.unwrap_or(0);
+    let remote_status = crate::engine::anilist::import::local_status(remote.status.as_deref().unwrap_or(""));
+    let take = progress > local.watched_episodes
+        || (progress == local.watched_episodes && remote_status == "completed");
+    let remote_score = remote.score.map(|s| s.round() as i32).filter(|s| *s > 0);
+    let score = local.score.or(remote_score);
+    let notes = local.notes.clone().filter(|n| !n.is_empty()).or(remote.notes).unwrap_or_default();
+    storage
+        .upsert_list_entry_full(
+            anime_id,
+            if take { remote_status } else { &local.status },
+            if take { progress } else { local.watched_episodes },
+            score,
+            &notes,
+            local.local_updated,
+            remote.updated_at.unwrap_or(0),
+        )
+        .await?;
+    // A score given here still has to reach AniList.
+    Ok(if take && score == remote_score { Compared::TookAniList } else { Compared::Send })
 }
 
 /// Queue an AniList update for an anime's current list state. Best-effort and

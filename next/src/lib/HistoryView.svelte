@@ -14,37 +14,46 @@
 
   // Reload what is already on show, newest first, so watches recorded since
   // the last visit appear without losing the place in a long list.
+  let loadSeq = 0; // only the latest request may show its rows
+
   async function refresh() {
+    const seq = ++loadSeq;
     loading = true;
     error = null;
     try {
+      // One row more than is shown says whether there is anything left to load.
       const count = Math.max(offset, pageSize);
-      entries = await getWatchHistory(query || undefined, count, 0);
-      hasMore = entries.length === count;
+      const found = await getWatchHistory(query || undefined, count + 1, 0);
+      if (seq !== loadSeq) return;
+      hasMore = found.length > count;
+      entries = found.slice(0, count);
       offset = entries.length;
     } catch (e) {
-      error = explainError("Your watch history couldn't be loaded.", e);
+      if (seq === loadSeq) error = explainError("Your watch history couldn't be loaded.", e);
     } finally {
-      loading = false;
+      if (seq === loadSeq) loading = false;
     }
   }
 
   async function load(reset = false) {
+    const seq = ++loadSeq;
     if (reset) { offset = 0; entries = []; hasMore = true; }
     loading = true;
     error = null;
     try {
-      const newEntries = await getWatchHistory(query || undefined, pageSize, offset);
+      const found = await getWatchHistory(query || undefined, pageSize + 1, offset);
+      if (seq !== loadSeq) return;
+      const newEntries = found.slice(0, pageSize);
       // Watches recorded since push older rows down, so a page can overlap
       // the one before it.
       const seen = new Set(entries.map((e) => e.id));
       entries = [...entries, ...newEntries.filter((e) => !seen.has(e.id))];
-      hasMore = newEntries.length === pageSize;
+      hasMore = found.length > pageSize;
       offset += newEntries.length;
     } catch (e) {
-      error = explainError("Your watch history couldn't be loaded.", e);
+      if (seq === loadSeq) error = explainError("Your watch history couldn't be loaded.", e);
     } finally {
-      loading = false;
+      if (seq === loadSeq) loading = false;
     }
   }
 

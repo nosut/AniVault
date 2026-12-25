@@ -59,4 +59,11 @@ describe('entryLabel', () => {
     expect(markerLabels.missing).toBe('Not downloaded');
     expect(markerLabels.future).toBe('Upcoming');
   });
+
+  it('names a running download with its progress', () => {
+    const entry = { title: 'Frieren', next_episode: 7, watched: false };
+    expect(episodeMarker({ has_file: false, airing_at: NOW - 60 }, NOW, true)).toBe('downloading');
+    expect(episodeMarker({ has_file: true, airing_at: NOW - 60 }, NOW, true)).toBe('have');
+    expect(entryLabel(entry, 'downloading')).toBe('Frieren Ep 7 (Downloading)');
+  });
 });

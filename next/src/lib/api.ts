@@ -207,7 +207,13 @@ export interface SonarrSyncedEvent {
   };
 }
 
+/** List entries changed in the background (the automatic AniList check, a corrected show). */
+export interface ListChangedEvent {
+  ListChanged: Record<string, never>;
+}
+
 export type EngineEvent =
+  | ListChangedEvent
   | MediaDetectedEvent
   | PlaybackDetectedEvent
   | PlaybackEndedEvent
@@ -298,6 +304,18 @@ export function discoverV1Data(invokeFn: InvokeFn = tauriInvoke): Promise<V1Data
 
 export function runMigration(strategy: 'Skip' | 'Merge', invokeFn: InvokeFn = tauriInvoke): Promise<MigrationReport> {
   return invokeFn<MigrationReport>('run_migration', { strategy });
+}
+
+export interface BackupFile {
+  path: string;
+  taken_at: number;
+  size_bytes: number;
+  /** Saved automatically just before an earlier restore. */
+  before_restore: boolean;
+}
+
+export function listBackups(invokeFn: InvokeFn = tauriInvoke): Promise<BackupFile[]> {
+  return invokeFn<BackupFile[]>('list_backups');
 }
 
 export function backupDatabase(invokeFn: InvokeFn = tauriInvoke): Promise<string> {
@@ -475,9 +493,20 @@ export function unmapKnownFiles(filePaths: string[], invokeFn: InvokeFn = tauriI
   return invokeFn<number>('unmap_known_files', { filePaths });
 }
 
-/** Add a show to the library with `status`, unless it is already there. */
-export function importAnilistAnime(animeId: number, status: 'watching' | 'plan_to_watch' = 'watching', invokeFn: InvokeFn = tauriInvoke): Promise<void> {
-  return invokeFn<void>('import_anilist_anime', { animeId, status });
+/** Undo an unmap; files mapped again since are left alone. Resolves to how many were put back. */
+export function restoreUnmappedFiles(files: FileIndexEntry[], invokeFn: InvokeFn = tauriInvoke): Promise<number> {
+  const mapped = files.filter((f) => f.anime_id != null).map((f) => ({
+    file_path: f.file_path, anime_id: f.anime_id, episode: f.episode ?? 0, confidence: f.confidence, mapping_source: f.mapping_source,
+  }));
+  return invokeFn<number>('restore_unmapped_files', { files: mapped });
+}
+
+/**
+ * Add a show to the library, unless it is already there. With a `status` the
+ * addition also goes to AniList. Resolves to whether it was added.
+ */
+export function importAnilistAnime(animeId: number, status: 'watching' | 'plan_to_watch' | null = null, invokeFn: InvokeFn = tauriInvoke): Promise<boolean> {
+  return invokeFn<boolean>('import_anilist_anime', { animeId, status });
 }
 
 export interface DeepMatchReport {
@@ -1047,4 +1076,53 @@ export function removeFromSonarr(sonarrId: number, deleteFiles: boolean, invokeF
 
 export function deleteAnimeFiles(animeId: number, invokeFn: InvokeFn = tauriInvoke): Promise<DeleteFilesReport> {
   return invokeFn<DeleteFilesReport>('delete_anime_files', { animeId });
+}
+
+/** One item of Sonarr's download queue, for a show in the library. */
+export interface DownloadEntry {
+  anime_id: number;
+  title: string;
+  image_url: string | null;
+  episode: number | null;
+  percent: number;
+  state: 'downloading' | 'queued' | 'paused' | 'importing' | 'attention';
+  seconds_left: number | null;
+}
+
+export function getDownloadQueue(invokeFn: InvokeFn = tauriInvoke): Promise<DownloadEntry[]> {
+  return invokeFn<DownloadEntry[]>('get_download_queue');
+}
+
+export interface UnlistedShow {
+  anime_id: number;
+  title: string;
+  image_url: string | null;
+  episode: number;
+}
+
+/** The show being played when it isn't on the list and is worth asking about. */
+export function findUnlistedShow(file: string, windowTitle: string | null, invokeFn: InvokeFn = tauriInvoke): Promise<UnlistedShow | null> {
+  return invokeFn<UnlistedShow | null>('find_unlisted_show', { file, windowTitle });
+}
+
+export function dismissUnlistedShow(animeId: number, invokeFn: InvokeFn = tauriInvoke): Promise<void> {
+  return invokeFn<void>('dismiss_unlisted_show', { animeId });
+}
+
+export function notifyUnlistedShow(title: string, invokeFn: InvokeFn = tauriInvoke): Promise<void> {
+  return invokeFn<void>('notify_unlisted_show', { title });
+}
+
+export interface TrackAsReport {
+  /** The episode that had been recorded for the wrong show, now undone. */
+  took_back: number | null;
+  /** AniList may still list the wrong show; AniVault can't remove it there. */
+  still_on_anilist: boolean;
+}
+
+/** Track a file as the given show. `episode` 0 means unknown. */
+export function trackAs(
+  file: string, animeId: number, episode: number, insteadOf: number | null, watched: boolean, invokeFn: InvokeFn = tauriInvoke,
+): Promise<TrackAsReport> {
+  return invokeFn<TrackAsReport>('track_as', { file, animeId, episode, insteadOf, watched });
 }

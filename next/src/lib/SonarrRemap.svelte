@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { singleClick } from './a11y';
   import ErrorNotice from './ErrorNotice.svelte';
   import { explainError, type ExplainedError } from './errors';
   import { createEventDispatcher, onDestroy } from 'svelte';
@@ -34,7 +35,10 @@
     error = null;
     try {
       const found = await searchLibrary(q, null, 10, 0);
-      if (seq === searchSeq) results = found;
+      if (seq !== searchSeq) return;
+      results = found;
+      // Confirm must only ever apply to a show that is on screen.
+      if (!found.some((r) => r.anime_id === selectedId)) selectedId = null;
     } catch (e) {
       if (seq === searchSeq) error = { ...explainError("Your library couldn't be searched.", e), retry: () => search(q) };
     } finally {
@@ -149,7 +153,7 @@
         </button>
         {#if currentAnimeId}
           {#if confirmingUnmap}
-            <button type="button" class="remap-unmap" disabled={saving} on:click={unmap}>
+            <button type="button" class="remap-unmap" disabled={saving} on:click={singleClick(unmap)}>
               {saving ? 'Saving…' : 'Confirm unmap?'}
             </button>
           {:else}

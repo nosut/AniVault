@@ -67,8 +67,10 @@ fn score_title_match(query: &str, candidate: &str) -> u8 {
     //
     // A query that says *more* than the candidate is usually a different show
     // ("Naruto Shippuuden" is not "Naruto"), so then only a year or "TV" may be
-    // left over. A query that says less is a shortened title, which is fine.
-    let shortened = c.contains(&q);
+    // left over. A query that says less is a shortened title, which is fine when
+    // it is whole words ("Gate" is not "Steins;Gate") and is either the start of
+    // the title or more than one word of it.
+    let shortened = format!(" {c} ").contains(&format!(" {q} ")) && (c.starts_with(&q) || q.contains(' '));
     let only_noise_added = || q.contains(&c) && q.replacen(&c, " ", 1).split_whitespace().all(is_title_noise);
     if q.len().min(c.len()) >= 4 && (shortened || only_noise_added()) {
         return 80;
@@ -150,6 +152,9 @@ async fn known_result(
     }))
 }
 
+/// The most a guess may score when tracking must not act on it by itself.
+const SUGGESTION_ONLY: u8 = 59;
+
 pub async fn recognize_file(
     file_path: &str,
     window_title: Option<&str>,
@@ -157,8 +162,12 @@ pub async fn recognize_file(
 ) -> anyhow::Result<RecognitionResult> {
     // 1. Exact full-path index lookup — only for real paths. Players like mpv put
     //    the window title in `file_path`, which must never be used as a file key.
+    // The user took this file off a show (or ignored it): titles may still
+    // suggest one, but never with enough confidence to track it unasked.
+    let mut hands_off = false;
     if looks_like_path(file_path) {
         if let Some(existing) = storage.get_file_index(file_path).await? {
+            hands_off |= existing.is_hands_off();
             if let Some(anime_id) = existing.anime_id {
                 if let Some(res) = known_result(storage, anime_id, existing.confidence, existing.episode).await? {
                     return Ok(res);
@@ -176,12 +185,15 @@ pub async fn recognize_file(
     let is_path = looks_like_path(file_path);
     let fname_source = if is_path { file_path } else { window_title.unwrap_or(file_path) };
     if let Some(fname) = extract_video_filename(fname_source) {
-        if let Some(existing) = storage.get_file_index_by_filename(&fname).await? {
-            if let Some(anime_id) = existing.anime_id {
-                if let Some(res) = known_result(storage, anime_id, existing.confidence, existing.episode).await? {
-                    return Ok(res);
+        match storage.get_file_index_by_filename(&fname).await? {
+            Some(existing) => {
+                if let Some(anime_id) = existing.anime_id {
+                    if let Some(res) = known_result(storage, anime_id, existing.confidence, existing.episode).await? {
+                        return Ok(res);
+                    }
                 }
             }
+            None => hands_off |= storage.is_hands_off_filename(&fname).await?,
         }
     }
 
@@ -215,7 +227,10 @@ pub async fn recognize_file(
             serde_json::from_str(&anime.titles_json).unwrap_or_default();
         let romaji = titles["romaji"].as_str().unwrap_or("");
 
-        let confidence = score_titles_json(&parsed.cleaned_title, &anime.titles_json);
+        let mut confidence = score_titles_json(&parsed.cleaned_title, &anime.titles_json);
+        if hands_off {
+            confidence = confidence.min(SUGGESTION_ONLY);
+        }
 
         if confidence >= 20 {
             candidates.push(MatchCandidate {
@@ -319,7 +334,7 @@ pub async fn confirm_identification(
         episode
     } else {
         crate::engine::session::only_episode(state, anime_id).await?.ok_or_else(|| {
-            anyhow::anyhow!("The file name has no episode number. Map the file in the file manager instead.")
+            anyhow::anyhow!("The file name has no episode number. Use \"Choose show and episode\" to enter it.")
         })?
     };
 
@@ -357,6 +372,7 @@ pub async fn confirm_identification(
     // candidates came straight back on the next tick.
     let path = looks_like_path(file_path).then_some(file_path);
     crate::engine::session::record_progress(state, anime_id, episode, None, path, "confirmed").await?;
+    crate::engine::now_tracking::recorded_from(state, file_path);
 
     Ok(())
 }

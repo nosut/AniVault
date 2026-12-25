@@ -219,3 +219,49 @@ async fn a_completed_show_stays_completed_otherwise() {
     assert_eq!(status_after(&completed_show(5).await, None, 6).await, "completed");
     assert_eq!(status_after(&completed_show(12).await, Some("completed"), 3).await, "completed");
 }
+
+#[tokio::test]
+async fn adding_a_show_syncs_it_once_and_leaves_one_already_listed_alone() {
+    use anivault_core::commands::add_to_list;
+    let state = fresh_test_state().await;
+    anivault_core::engine::anilist::auth::store_token(&state.storage, "t").await.unwrap();
+    for id in [1, 2] {
+        state.storage.insert_minimal_anime(id, "Test").await.unwrap();
+    }
+    state.storage.upsert_list_entry_full(2, "watching", 5, None, "", 0, 0).await.unwrap();
+
+    assert!(add_to_list(&state, 1, Some("plan_to_watch")).await.unwrap());
+    assert!(!add_to_list(&state, 2, Some("plan_to_watch")).await.unwrap());
+    assert_eq!(state.storage.get_list_entry(1).await.unwrap().unwrap().status, "plan_to_watch");
+    assert_eq!(state.storage.get_list_entry(2).await.unwrap().unwrap().status, "watching");
+    let queued = state.storage.fetch_pending_sync_rows("anilist", 50).await.unwrap();
+    assert_eq!(queued.iter().map(|r| r.anime_id).collect::<Vec<_>>(), [1]);
+}
+
+#[tokio::test]
+async fn undoing_an_unmap_restores_each_mapping_as_it_was() {
+    use anivault_core::commands::{restore_unmapped_files_inner, UnmappedFile};
+    use anivault_core::engine::storage::MappingSource;
+    let state = fresh_test_state().await;
+    for id in [1, 2] {
+        state.storage.insert_minimal_anime(id, "Test").await.unwrap();
+    }
+    let paths: Vec<String> = ["D:/A/1.mkv", "D:/A/2.mkv"].map(String::from).into();
+    state.storage.upsert_file_index(&paths[0], Some(1), 3, 85, MappingSource::Inherited, 1).await.unwrap();
+    state.storage.upsert_file_index(&paths[1], Some(1), 4, 100, MappingSource::Manual, 1).await.unwrap();
+    state.storage.unmap_file_indexes(&paths).await.unwrap();
+    // Mapped elsewhere since: the undo must not take it back.
+    state.storage.upsert_file_index(&paths[1], Some(2), 9, 100, MappingSource::Manual, 2).await.unwrap();
+
+    let old = |path: &str, episode, confidence, mapping_source| UnmappedFile {
+        file_path: path.into(), anime_id: 1, episode, confidence, mapping_source,
+    };
+    let restored = restore_unmapped_files_inner(
+        vec![old(&paths[0], 3, 85, MappingSource::Inherited), old(&paths[1], 4, 100, MappingSource::Manual)],
+        &state,
+    ).await.unwrap();
+    assert_eq!(restored, 1);
+    let row = state.storage.get_file_index(&paths[0]).await.unwrap().unwrap();
+    assert_eq!((row.anime_id, row.episode, row.confidence, row.mapping_source), (Some(1), Some(3), 85, MappingSource::Inherited));
+    assert_eq!(state.storage.get_file_index(&paths[1]).await.unwrap().unwrap().anime_id, Some(2));
+}

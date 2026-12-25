@@ -54,6 +54,26 @@ const KEEP_BACKUPS: usize = 5;
 /// `backup_database` writes count, so a copy the user named is left alone, and
 /// so are the `.pre-restore.` safety copies.
 fn backups_beyond(db_path: &str, keep: usize) -> Vec<std::path::PathBuf> {
+    list_backups(db_path)
+        .into_iter()
+        .filter(|b| !b.before_restore)
+        .skip(keep)
+        .map(|b| b.path.into())
+        .collect()
+}
+
+/// A copy of the database that can be restored.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct BackupFile {
+    pub path: String,
+    pub taken_at: i64,
+    pub size_bytes: u64,
+    /// Saved automatically just before an earlier restore.
+    pub before_restore: bool,
+}
+
+/// Every copy AniVault made of `db_path`, newest first.
+pub fn list_backups(db_path: &str) -> Vec<BackupFile> {
     let db = std::path::Path::new(db_path);
     let (Some(dir), Some(name)) = (db.parent(), db.file_name().and_then(|n| n.to_str())) else {
         return Vec::new();
@@ -61,16 +81,26 @@ fn backups_beyond(db_path: &str, keep: usize) -> Vec<std::path::PathBuf> {
     let Ok(files) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let prefix = format!("{name}.backup.");
-    let mut backups: Vec<(u64, std::path::PathBuf)> = files
+    // Only the names AniVault writes: a copy the user named isn't one of them.
+    let mut backups: Vec<BackupFile> = files
         .flatten()
         .filter_map(|f| {
-            let taken_at = f.file_name().to_str()?.strip_prefix(&prefix)?.parse().ok()?;
-            Some((taken_at, f.path()))
+            let file_name = f.file_name();
+            let rest = file_name.to_str()?.strip_prefix(name)?;
+            let (stamp, before_restore) = match rest.strip_prefix(".backup.") {
+                Some(stamp) => (stamp, false),
+                None => (rest.strip_prefix(".pre-restore.")?, true),
+            };
+            Some(BackupFile {
+                path: f.path().to_string_lossy().to_string(),
+                taken_at: stamp.parse::<u32>().ok()?.into(),
+                size_bytes: f.metadata().ok()?.len(),
+                before_restore,
+            })
         })
         .collect();
-    backups.sort_by_key(|(taken_at, _)| std::cmp::Reverse(*taken_at));
-    backups.into_iter().skip(keep).map(|(_, path)| path).collect()
+    backups.sort_by_key(|b| std::cmp::Reverse(b.taken_at));
+    backups
 }
 
 /// Restore the database from a backup file.

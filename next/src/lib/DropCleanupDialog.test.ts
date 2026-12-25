@@ -88,3 +88,19 @@ it('says a removed show stays on AniList', async () => {
   await settle();
   expect(document.body.textContent).toContain('AniList');
 });
+
+it('asks before a removal that has nothing to clean up, when told to', async () => {
+  document.body.innerHTML = '<div id="app"></div>';
+  vi.mocked(getStatusChangePreview).mockResolvedValue([{ ...preview([])[0]!, sonarr: null }] as never);
+  const settled = vi.fn();
+  createClassComponent({
+    component: DropCleanupDialog,
+    target: document.getElementById('app')!,
+    props: { request: { kind: 'remove', status: 'removed', shows: [{ animeId: 2, title: 'Season 2' }], settle: settled, alwaysAsk: true } },
+  });
+  await settle();
+  expect(settled).not.toHaveBeenCalled();
+  expect(document.body.textContent).toContain('Remove Season 2 from your library?');
+  [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'Remove')!.click();
+  expect(settled).toHaveBeenCalledWith(true);
+});

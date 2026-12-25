@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { singleClick } from './a11y';
   import ErrorNotice from './ErrorNotice.svelte';
   import { explainError, type ExplainedError } from './errors';
   import { onMount, onDestroy } from 'svelte';
@@ -12,25 +13,18 @@
     setKnownFilesIgnored,
     deleteKnownFiles,
     setKnownFileMappings,
-    searchLibrary,
-    searchAnime,
     importAnilistAnime,
     deepMatchViaAnilist,
     type KnownFileEntry,
     type EngineEvent,
   } from './api';
+  import ShowPicker, { type PickedShow } from './ShowPicker.svelte';
   import { knownFileMappingLabel, mappedEpisode } from './fileMappingUi';
 
   type Filter = 'all' | 'unmapped' | 'mapped' | 'ignored';
-  type MapSource = 'library' | 'anilist';
   interface Group {
     key: string;
     files: KnownFileEntry[];
-  }
-  interface MapCandidate {
-    anime_id: number;
-    title: string;
-    from_anilist: boolean;
   }
 
   let entries: KnownFileEntry[] = [];
@@ -63,11 +57,7 @@
 
   // Bulk-map panel state
   let mapOpen = false;
-  let mapSource: MapSource = 'library';
-  let mapQuery = '';
-  let mapResults: MapCandidate[] = [];
-  let mapSearching = false;
-  let mapSelected: MapCandidate | null = null;
+  let mapSelected: PickedShow | null = null;
   let mapOffset = 0;
   let mapSaving = false;
   let mapError: ActionError | null = null;
@@ -135,6 +125,15 @@
   });
 
   $: groups = buildGroups(visible);
+
+  // Bulk actions work on what's on screen: narrowing the list unticks the rest.
+  $: pruneSelection(visible);
+  function pruneSelection(shown: KnownFileEntry[]) {
+    if (selected.size === 0) return;
+    const paths = new Set(shown.map((e) => e.file_path));
+    const kept = [...selected].filter((p) => paths.has(p));
+    if (kept.length !== selected.size) selected = new Set(kept);
+  }
 
   function buildGroups(list: KnownFileEntry[]): Group[] {
     const map = new Map<string, KnownFileEntry[]>();
@@ -342,8 +341,6 @@
 
   function openMap() {
     mapOpen = true;
-    mapQuery = '';
-    mapResults = [];
     mapSelected = null;
     mapOffset = 0;
     mapError = null;
@@ -352,34 +349,6 @@
     mapOpen = false;
     mapSelected = null;
     mapError = null;
-  }
-
-  function setMapSource(src: MapSource) {
-    if (mapSource === src) return;
-    mapSource = src;
-    mapResults = [];
-    mapSelected = null;
-    mapError = null;
-  }
-
-  async function handleMapSearch() {
-    if (!mapQuery.trim()) return;
-    mapSearching = true;
-    mapError = null;
-    mapSelected = null;
-    try {
-      if (mapSource === 'anilist') {
-        const res = await searchAnime(mapQuery.trim());
-        mapResults = res.map((r) => ({ anime_id: r.id, title: r.title, from_anilist: true }));
-      } else {
-        const res = await searchLibrary(mapQuery.trim(), null, 25, 0);
-        mapResults = res.map((r) => ({ anime_id: r.anime_id, title: r.title, from_anilist: false }));
-      }
-    } catch (err) {
-      mapError = { ...explainError("The search didn't go through.", err), retry: handleMapSearch };
-    } finally {
-      mapSearching = false;
-    }
   }
 
   async function applyMap() {
@@ -470,7 +439,7 @@
         <button class="mini-btn" on:click={() => bulkIgnore(true)}>Ignore</button>
         <button class="mini-btn" on:click={() => bulkIgnore(false)}>Un-ignore</button>
         {#if confirmingBulkRemove}
-          <button class="mini-btn danger" on:click={bulkRemove}>Confirm remove {selectedCount}?</button>
+          <button class="mini-btn danger" on:click={singleClick(bulkRemove)}>Confirm remove {selectedCount}?</button>
           <button class="mini-btn" on:click={cancelBulkRemove}>Cancel</button>
         {:else}
           <button class="mini-btn danger" on:click={armBulkRemove}>Remove</button>
@@ -481,47 +450,7 @@
 
     {#if mapOpen}
       <div class="map-editor">
-        <div class="map-source-toggle" role="tablist" aria-label="Search source">
-          <button type="button" class="chip" class:active={mapSource === 'library'} on:click={() => setMapSource('library')}>
-            My library
-          </button>
-          <button type="button" class="chip" class:active={mapSource === 'anilist'} on:click={() => setMapSource('anilist')}>
-            AniList
-          </button>
-          {#if mapSource === 'anilist'}
-            <span class="map-source-hint">Selecting an AniList result imports it to your library as “Watching”.</span>
-          {/if}
-        </div>
-        <div class="map-search-row">
-          <input
-            class="form-input"
-            type="text"
-            placeholder={mapSource === 'anilist' ? 'Search AniList…' : 'Search your library…'}
-            bind:value={mapQuery}
-            on:keydown={(ev) => ev.key === 'Enter' && handleMapSearch()}
-          />
-          <button class="action-btn" on:click={handleMapSearch} disabled={mapSearching || !mapQuery.trim()}>
-            {mapSearching ? 'Searching…' : 'Search'}
-          </button>
-        </div>
-
-        {#if mapResults.length > 0}
-          <ul class="map-results" role="listbox">
-            {#each mapResults as r (r.anime_id)}
-              <li>
-                <button
-                  type="button"
-                  class="map-result"
-                  class:selected={mapSelected?.anime_id === r.anime_id}
-                  on:click={() => (mapSelected = r)}
-                >
-                  <span class="map-result-title">{r.title}</span>
-                  <span class="map-result-id">#{r.anime_id}</span>
-                </button>
-              </li>
-            {/each}
-          </ul>
-        {/if}
+        <ShowPicker bind:selected={mapSelected} anilistHint="Selecting an AniList result imports it to your library as “Watching”." />
 
         <div class="map-confirm-row">
           <label class="map-ep-label">
@@ -596,7 +525,7 @@
                       <button class="mini-btn" on:click={() => handleIgnoreOne(e, false)}>Un-ignore</button>
                     {/if}
                     {#if armedRemovePath === e.file_path}
-                      <button class="mini-btn danger" on:click={() => handleRemoveOne(e)}>Confirm?</button>
+                      <button class="mini-btn danger" on:click={singleClick(() => handleRemoveOne(e))}>Confirm?</button>
                       <button class="mini-btn" on:click={cancelRemoveOne}>Cancel</button>
                     {:else}
                       <button class="mini-btn danger" on:click={() => armRemoveOne(e.file_path)}>Remove</button>
@@ -704,21 +633,6 @@
     padding: 0.7rem 0.8rem; border: 1px solid rgba(var(--color-accent-rgb), 0.2); border-radius: 10px;
     background: rgba(var(--color-accent-rgb), 0.05); display: grid; gap: 0.6rem;
   }
-  .map-source-toggle { display: flex; align-items: center; gap: 0.4rem; flex-wrap: wrap; }
-  .map-source-hint { font-size: 0.72rem; color: var(--color-muted); }
-  .map-search-row { display: flex; gap: 0.5rem; }
-  .map-search-row .form-input { flex: 1; }
-  .map-results { list-style: none; padding: 0; margin: 0; display: grid; gap: 0.2rem; max-height: 14rem; overflow-y: auto; }
-  .map-result {
-    width: 100%; display: flex; justify-content: space-between; gap: 0.75rem; align-items: center;
-    border: 1px solid rgba(var(--color-accent-rgb), 0.12); border-radius: 6px; padding: 0.4rem 0.6rem;
-    background: rgba(255, 255, 255, 0.03); color: var(--color-text); cursor: pointer; font-family: inherit;
-    font-size: 0.8rem; text-align: left;
-  }
-  .map-result:hover { border-color: rgba(var(--color-accent-rgb), 0.35); }
-  .map-result.selected { background: rgba(var(--color-accent-rgb), 0.2); border-color: rgba(var(--color-accent-rgb), 0.55); }
-  .map-result-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .map-result-id { color: var(--color-muted); flex-shrink: 0; }
 
   .map-confirm-row { display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap; }
   .map-ep-label { display: flex; align-items: center; gap: 0.4rem; font-size: 0.76rem; color: var(--color-muted); }

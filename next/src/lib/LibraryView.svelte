@@ -7,10 +7,10 @@
 
 <script lang="ts">
   import ErrorNotice from './ErrorNotice.svelte';
-  import { playFile, showInFolder } from './notify';
+  import { playFile } from './notify';
   import { explainError, explainFailures, type ExplainedError, type StepFailure } from './errors';
   import { getPref, setPref } from './prefs';
-  import { activateOnKey } from './a11y';
+  import { activateOnKey, singleClick } from './a11y';
   import { onMount, onDestroy } from 'svelte';
   import { cleanupApplied, offerRemovalCleanup, requestCleanup, requestRemonitor, REMOVAL_NOTE } from './dropCleanup';
   import { createEventDispatcher } from 'svelte';
@@ -21,7 +21,8 @@
     groupSelection, toggleGroupSelection, pruneSelection,
     nextAiringByAnime, formatAiringCountdown, nextAiringSortVal, airingSoonMarker,
   } from './libraryUi';
-  import { LayoutGrid, List, ChevronUp, ChevronDown, ChevronRight, ChevronLeft, Play, FolderOpen, RotateCw, Trash2, Eraser, Radar } from 'lucide-svelte';
+  import ShowMenu from './ShowMenu.svelte';
+  import { LayoutGrid, List, ChevronUp, ChevronDown, Play, Radar } from 'lucide-svelte';
 
   export let events: EngineEvent[] = [];
 
@@ -238,6 +239,14 @@
     if (entries.length > 0) void loadEpisodeFiles(entries);
   }
 
+  // Playback can start or finish a show, which moves it between tabs.
+  $: applyStatusChanges(events);
+  function applyStatusChanges(evs: EngineEvent[]) {
+    if (!evs || !evs.some((e) => 'StatusChanged' in e || 'ListChanged' in e)) return;
+    void load(true);
+    void loadStats();
+  }
+
   function tabCount(value: string | null): number | null {
     if (!stats) return null;
     switch (value) {
@@ -277,9 +286,10 @@
   // tab chosen after it.
   let loadSeq = 0;
 
-  async function load() {
+  // `quiet` refreshes the rows in place, without the placeholder rows.
+  async function load(quiet = false) {
     const seq = ++loadSeq;
-    loading = true;
+    if (!quiet) loading = true;
     error = null;
     try {
       // A search spans the whole library — ignore the selected category tab so
@@ -288,13 +298,8 @@
       const results = await searchLibrary(query, searchFilter, LIBRARY_FETCH_LIMIT, 0);
       if (seq !== loadSeq) return;
       entries = results;
-      // Only the first load after a remount prunes: a show deleted or moved to
-      // another status from its detail page must not come back still checked.
-      // Later loads (tab switches, searches) leave the selection alone.
-      if (!selectionPruned) {
-        selectionPruned = true;
-        selectedIds = pruneSelection(selectedIds, results);
-      }
+      // The batch actions must never reach a show that isn't listed.
+      selectedIds = pruneSelection(selectedIds, results);
       if (results.length > 0) {
         loadEpisodeFiles(results);
       }
@@ -380,11 +385,7 @@
       entry.status = newStatus;
       // Reflect the change: drop the row if the active filter now excludes it,
       // otherwise reassign so the badge re-renders.
-      if (statusFilter && statusFilter !== newStatus) {
-        entries = entries.filter((e) => e.anime_id !== entry.anime_id);
-      } else {
-        entries = [...entries];
-      }
+      commitEntries();
       void loadStats();
     } catch (e) {
       actionError = {
@@ -441,7 +442,6 @@
   // reactive declaration shadowing the module-level variable.
   function keepSelection(ids: Set<number>) { keptSelection = ids; }
   $: keepSelection(selectedIds);
-  let selectionPruned = false;
   $: allSelected = groupSelection(sortedEntries, selectedIds) === 'all';
   let batchUpdating = false;
 
@@ -605,52 +605,17 @@
 
   function openContextMenu(e: MouseEvent, entry: LibraryEntry) {
     e.preventDefault();
-    ctxMenu = { x: Math.min(e.clientX, window.innerWidth - 240), y: Math.min(e.clientY, window.innerHeight - 320), entry };
+    ctxMenu = { x: e.clientX, y: e.clientY, entry };
   }
-  function closeContextMenu() { ctxMenu = null; }
-
-  function ctxFiles(): { ep: number; path: string }[] {
-    if (!ctxMenu) return [];
-    return (episodeFilesMap.get(ctxMenu.entry.anime_id) ?? [])
-      .map(f => ({ ep: f.episode ?? 0, path: f.file_path }))
-      .filter(f => f.ep > 0)
-      .sort((a, b) => a.ep - b.ep);
-  }
-  function playCtxPath(path: string) { playFile(path); closeContextMenu(); }
-  function ctxNextEp(): number | null {
-    if (!ctxMenu) return null;
-    const files = ctxFiles();
-    const f = files.find(x => x.ep === ctxMenu!.entry.watched_episodes + 1)
-      ?? files.find(x => x.ep > ctxMenu!.entry.watched_episodes);
-    return f ? f.ep : null;
-  }
-  function ctxPrevEp(): number | null {
-    if (!ctxMenu) return null;
-    const want = ctxMenu.entry.watched_episodes;
-    const f = ctxFiles().filter(x => x.ep <= want).sort((a, b) => b.ep - a.ep)[0];
-    return f ? f.ep : null;
-  }
-  function playCtxEp(ep: number | null) {
-    if (ep == null) return;
-    const f = ctxFiles().find(x => x.ep === ep);
-    if (f) playCtxPath(f.path);
-  }
-  function ctxOpenFolder() {
-    const first = ctxFiles()[0];
-    if (first) showInFolder(first.path);
-    closeContextMenu();
-  }
-  function ctxCleanup() {
-    if (!ctxMenu) return;
-    const { anime_id, title } = ctxMenu.entry;
-    closeContextMenu();
-    requestCleanup([{ animeId: anime_id, title }]);
-  }
-  function ctxRemonitor() {
-    if (!ctxMenu) return;
-    const { anime_id, title } = ctxMenu.entry;
-    closeContextMenu();
-    requestRemonitor([{ animeId: anime_id, title }]);
+  async function setStatusFor(entry: LibraryEntry, status: string) {
+    actionError = null;
+    try {
+      await updateListEntry(entry.anime_id, { status });
+      await load(true);
+      void loadStats();
+    } catch (e) {
+      actionError = { ...explainError(`"${entry.title}" couldn't be moved to ${statusLabel(status)}.`, e), retry: () => setStatusFor(entry, status) };
+    }
   }
   function batchRemonitor() {
     requestRemonitor([...selectedIds].map((id) => ({ animeId: id, title: titleOf(id) })));
@@ -664,19 +629,18 @@
     catch { /* The marker is a convenience; the menu action still works. */ }
   }
   let showUnmonitoredOnly = false;
+  function toggleUnmonitoredOnly() {
+    showUnmonitoredOnly = !showUnmonitoredOnly;
+    if (showUnmonitoredOnly) selectedIds = new Set([...selectedIds].filter((id) => unmonitoredIds.has(id)));
+  }
 
   function batchCleanup() {
     requestCleanup([...selectedIds].map((id) => ({ animeId: id, title: titleOf(id) })));
   }
-  async function ctxDelete() {
-    if (!ctxMenu) return;
-    await removeShow(ctxMenu.entry);
-  }
   async function removeShow(entry: LibraryEntry) {
-    closeContextMenu();
     actionError = null;
     try {
-      if (!(await offerRemovalCleanup([{ animeId: entry.anime_id, title: entry.title }]))) return;
+      if (!(await offerRemovalCleanup([{ animeId: entry.anime_id, title: entry.title }], true))) return;
       await deleteAnime(entry.anime_id);
       entries = entries.filter(e => e.anime_id !== entry.anime_id);
       void loadStats();
@@ -684,12 +648,7 @@
       actionError = { ...explainError(`"${entry.title}" couldn't be removed from your library.`, e), retry: () => removeShow(entry) };
     }
   }
-  async function ctxRescan() {
-    if (!ctxMenu) return;
-    await rescanFor(ctxMenu.entry);
-  }
   async function rescanFor(entry: LibraryEntry) {
-    closeContextMenu();
     actionError = null;
     try {
       await scanLibraryFolders();
@@ -860,7 +819,7 @@
         class:active={showUnmonitoredOnly}
         aria-pressed={showUnmonitoredOnly}
         title="Show only shows whose Sonarr series is unmonitored"
-        on:click={() => (showUnmonitoredOnly = !showUnmonitoredOnly)}
+        on:click={toggleUnmonitoredOnly}
       >
         Unmonitored<span class="tab-count"> ({unmonitoredIds.size})</span>
       </button>
@@ -869,7 +828,7 @@
   </div>
 
   {#if error}
-    <ErrorNotice {...error} actionLabel="Try again" on:action={load} on:dismiss={() => (error = null)} />
+    <ErrorNotice {...error} actionLabel="Try again" on:action={() => load()} on:dismiss={() => (error = null)} />
   {/if}
   {#if actionError}
     <ErrorNotice {...actionError} on:dismiss={() => (actionError = null)} />
@@ -978,7 +937,7 @@
     </div>
   {:else}
     <div class="table-wrap">
-      <table class:compact>
+      <table class:compact class:one-status={statusFilter !== null && !query.trim()}>
         <thead>
           <tr>
             <th class="col-check" scope="col">
@@ -1166,7 +1125,7 @@
                   <td class="col-check">
                     <input type="checkbox" checked={selectedIds.has(entry.anime_id)} on:change={() => toggleSelect(entry.anime_id)} on:click|stopPropagation aria-label={`Select ${entry.title}`} />
                   </td>
-                  <td>
+                  <td class="col-thumb">
                     {#if entry.image_url}
                       <img
                         class="thumb"
@@ -1197,7 +1156,7 @@
                       {/if}
                     </span>
                   </td>
-                  <td>
+                  <td class="col-status">
                     {#if entry.status === 'unlisted'}
                       <span class="no-status" aria-label="No list status">—</span>
                     {:else}
@@ -1285,50 +1244,39 @@
       <button class="action-btn" on:click={batchRemonitor} title="Monitor in Sonarr again and search for episodes">Monitor</button>
       {#if confirmingDelete}
         <span class="batch-count">{REMOVAL_NOTE}</span>
-        <button class="action-btn danger" on:click={confirmBatchDelete}>Confirm delete {selectedIds.size}</button>
+        <button class="action-btn danger" on:click={singleClick(confirmBatchDelete)}>Confirm delete {selectedIds.size}</button>
         <button class="action-btn" on:click={cancelBatchDelete}>Cancel</button>
       {:else}
         <button class="action-btn danger" on:click={armBatchDelete}>Delete</button>
       {/if}
+      <button class="action-btn" on:click={() => (selectedIds = new Set())} title="Untick every show">Clear</button>
     </div>
   {/if}
 
   {#if ctxMenu}
-    <div class="ctx-backdrop" on:click={closeContextMenu} on:contextmenu|preventDefault={closeContextMenu} role="presentation"></div>
-    <div class="ctx-menu" style="left: {ctxMenu.x}px; top: {ctxMenu.y}px;" role="menu">
-      <button class="ctx-item" role="menuitem" disabled={ctxNextEp() === null} on:click={() => playCtxEp(ctxNextEp())}>
-        <Play size={13} /> Play next{#if ctxNextEp() !== null} <span class="ctx-dim">Ep {ctxNextEp()}</span>{/if}
-      </button>
-      <button class="ctx-item" role="menuitem" disabled={ctxPrevEp() === null} on:click={() => playCtxEp(ctxPrevEp())}>
-        <ChevronLeft size={13} /> Play previous{#if ctxPrevEp() !== null} <span class="ctx-dim">Ep {ctxPrevEp()}</span>{/if}
-      </button>
-
-      <div class="ctx-sub">
-        <button class="ctx-item has-sub" role="menuitem" disabled={ctxFiles().length === 0}>Play episode <ChevronRight size={13} class="ctx-arrow" /></button>
-        {#if ctxFiles().length > 0}
-          <div class="ctx-submenu">
-            {#each ctxFiles() as f (f.path)}
-              <button class="ctx-item" role="menuitem" on:click={() => playCtxPath(f.path)}>Episode {f.ep}</button>
-            {/each}
-          </div>
-        {/if}
-      </div>
-
-      <div class="ctx-sep"></div>
-      <button class="ctx-item" role="menuitem" disabled={ctxFiles().length === 0} on:click={ctxOpenFolder}><FolderOpen size={13} /> Open folder</button>
-      <button class="ctx-item" role="menuitem" on:click={ctxRescan}><RotateCw size={13} /> Rescan episodes</button>
-      <button class="ctx-item" role="menuitem" on:click={ctxRemonitor}><Radar size={13} /> Monitor and search in Sonarr…</button>
-      <button class="ctx-item" role="menuitem" on:click={ctxCleanup}><Eraser size={13} /> Clean up Sonarr and files…</button>
-      <button class="ctx-item danger" role="menuitem" title={REMOVAL_NOTE} on:click={ctxDelete}><Trash2 size={13} /> Delete from library</button>
-    </div>
+    {@const entry = ctxMenu.entry}
+    {#key ctxMenu}
+      <ShowMenu
+        x={ctxMenu.x}
+        y={ctxMenu.y}
+        show={entry}
+        files={episodeFilesMap.get(entry.anime_id) ?? []}
+        on:close={() => (ctxMenu = null)}
+        on:details={() => dispatch('select', { anime_id: entry.anime_id })}
+        on:status={(e) => setStatusFor(entry, e.detail)}
+        on:rescan={() => rescanFor(entry)}
+        on:remove={() => removeShow(entry)}
+      />
+    {/key}
   {/if}
 </div>
 
-<svelte:window on:keydown={(e) => e.key === 'Escape' && closeContextMenu()} />
 
 <style>
   .library-view {
     display: grid;
+    /* Without the 0 minimum the widest row stretches the whole page. */
+    grid-template-columns: minmax(0, 1fr);
     gap: 1rem;
   }
 
@@ -1479,6 +1427,7 @@
     border-radius: var(--radius-card);
     background: rgba(255, 255, 255, 0.04);
     overflow-x: auto;
+    container-type: inline-size;
   }
 
   table {
@@ -1634,6 +1583,20 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  /* Too narrow for every column at full width: the title gives way first, so
+     progress and Play stay in view. */
+  @container (max-width: 60rem) {
+    table { min-width: 0; }
+    thead th, tbody td { padding-left: 0.5rem; padding-right: 0.5rem; }
+    .title-cell { width: 100%; max-width: 0; }
+  }
+  @container (max-width: 40rem) {
+    .col-thumb { display: none; }
+    /* A tab lists a single status, so the column only repeats it. */
+    table.one-status .col-status { display: none; }
+    .badge { white-space: nowrap; font-size: 0.68rem; padding: 0.15rem 0.45rem; }
   }
 
   .badge {
@@ -1880,86 +1843,6 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .ctx-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 40;
-  }
-
-  .ctx-menu {
-    position: fixed;
-    z-index: 41;
-    min-width: 11rem;
-    max-width: 16rem;
-    background: rgba(16, 21, 32, 0.98);
-    border: 1px solid rgba(var(--color-accent-rgb), 0.25);
-    border-radius: 10px;
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
-    padding: 0.35rem;
-    display: grid;
-    gap: 0.15rem;
-  }
-
-  .ctx-item {
-    display: flex;
-    align-items: center;
-    gap: 0.4rem;
-    width: 100%;
-    text-align: left;
-    border: none;
-    background: transparent;
-    color: var(--color-text);
-    font-family: var(--font-ui);
-    font-size: 0.82rem;
-    padding: 0.4rem 0.55rem;
-    border-radius: 6px;
-    cursor: pointer;
-    white-space: nowrap;
-  }
-
-  .ctx-item:hover:not(:disabled) {
-    background: rgba(var(--color-accent-rgb), 0.15);
-  }
-
-  .ctx-item:disabled {
-    opacity: 0.4;
-    cursor: default;
-  }
-
-  .ctx-item.danger { color: var(--color-danger-text); }
-  .ctx-item.danger:hover:not(:disabled) { background: rgba(var(--color-danger-rgb), 0.15); }
-
-  .ctx-dim { color: var(--color-muted); font-size: 0.75rem; }
-
-  .ctx-sep {
-    height: 1px;
-    background: rgba(var(--color-accent-rgb), 0.15);
-    margin: 0.25rem 0.3rem;
-  }
-
-  .ctx-sub { position: relative; }
-
-  .ctx-submenu {
-    display: none;
-    position: absolute;
-    left: 100%;
-    top: 0;
-    margin-left: 2px;
-    min-width: 8rem;
-    max-height: 18rem;
-    overflow-y: auto;
-    background: rgba(16, 21, 32, 0.99);
-    border: 1px solid rgba(var(--color-accent-rgb), 0.25);
-    border-radius: 10px;
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
-    padding: 0.35rem;
-    gap: 0.1rem;
-  }
-
-  .ctx-sub:hover .ctx-submenu,
-  .ctx-submenu:hover {
-    display: grid;
-  }
 
   @keyframes pulse {
     0%,
@@ -1996,6 +1879,7 @@
     position: sticky;
     bottom: 0;
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 0.5rem;
     padding: 0.6rem 1rem;

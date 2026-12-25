@@ -17,6 +17,9 @@ function cal(animeId: number, title: string, ep: number, airingAt: number, hasFi
 }
 
 vi.mock('./api', () => ({
+  getDownloadQueue: vi.fn(async () => [
+    { anime_id: 2, title: 'One Piece', image_url: null, episode: 1142, percent: 40, state: 'downloading', seconds_left: 600 },
+  ]),
   getLibraryStats: vi.fn(async () => ({ total: 327, watching: 12, completed: 300, on_hold: 5, dropped: 4, plan_to_watch: 6 })),
   getContinueWatching: vi.fn(async () => [
     { anime_id: 1, anime_title: 'Frieren S2', image_url: null, watched_episodes: 2, episode_count: 12, last_watched_at: 100 },
@@ -220,5 +223,27 @@ describe('DashboardView home layout', () => {
     expect(notice.textContent).toContain("Part of your dashboard couldn't be loaded");
     expect(notice.textContent).toContain("Jump back in couldn't be loaded.");
     expect(notice.textContent).not.toContain('connection refused');
+  });
+
+  it('shows what Sonarr is downloading, in place of the Get button', async () => {
+    const app = mount(DashboardView, { target: document.getElementById('app')!, props: { events: [] } });
+    await settle();
+    await settle();
+    expect(sectionText('downloads')).toContain('One Piece');
+    expect(sectionText('downloads')).toContain('40% · 10 min left');
+    const row = [...document.querySelectorAll('[data-testid="missing-downloads"] .missing-row')].find((r) => r.textContent!.includes('One Piece'))!;
+    expect(row.textContent).toContain('40%');
+    expect(row.querySelector('.get-btn')).toBeNull();
+    unmount(app);
+  });
+
+  it('reloads when the list changed in the background', async () => {
+    const app = createClassComponent({ component: DashboardView, target: document.getElementById('app')!, props: { events: [] } });
+    await settle();
+    vi.mocked(getContinueWatching).mockClear();
+    app.$set({ events: [{ ListChanged: {} }] });
+    await settle();
+    expect(getContinueWatching).toHaveBeenCalled();
+    app.$destroy();
   });
 });

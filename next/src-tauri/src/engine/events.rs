@@ -78,6 +78,9 @@ pub enum EngineEvent {
         indexed: i64,
         removed: i64,
     },
+    /// List entries changed behind the views' backs (the automatic AniList
+    /// check, a corrected show): anything showing progress should reload.
+    ListChanged {},
     /// The automatic Sonarr check re-imported the series. Views showing Sonarr
     /// state (monitoring, files on disk, mappings) should refresh.
     SonarrSynced {

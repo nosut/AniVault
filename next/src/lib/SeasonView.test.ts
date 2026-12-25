@@ -22,7 +22,7 @@ vi.mock('./api', () => ({
   FUTURE_SEASON_KEY: '__FUTURE__',
 }));
 
-import { getFutureAnime, getSeasonAnime, diffSeason, importAnilistAnime } from './api';
+import { getFutureAnime, getSeasonAnime, diffSeason, importAnilistAnime, updateListEntry } from './api';
 import SeasonView from './SeasonView.svelte';
 import { resetPrefs, setPref } from './prefs';
 
@@ -398,6 +398,36 @@ describe('SeasonView new-releases band', () => {
 
     expect(vi.mocked(diffSeason)).toHaveBeenCalledWith('__FUTURE__', 0, [futureEntry.id], true);
 
+    unmount(component);
+  });
+
+  it('leaves a show already in the library alone when adding it', async () => {
+    vi.mocked(updateListEntry).mockClear();
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const component = mount(SeasonView, { target });
+    await settle();
+    document.querySelector<HTMLElement>('.add-btn')!.click();
+    await settle();
+    expect(updateListEntry).not.toHaveBeenCalled();
+    unmount(component);
+  });
+
+  it('shows the season asked for last, whichever answer arrives first', async () => {
+    const resolvers: Array<(v: unknown) => void> = [];
+    vi.mocked(getSeasonAnime).mockImplementation(() => new Promise((resolve) => { resolvers.push(resolve as never); }));
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const component = mount(SeasonView, { target });
+    await settle();
+    target.querySelector<HTMLButtonElement>('button[aria-label="Next season"]')!.click();
+    await settle();
+    resolvers[1]!([{ ...seasonEntry, id: 91, title: 'Next Season Show' }]);
+    await settle();
+    resolvers[0]!([{ ...seasonEntry, id: 90, title: 'First Season Show' }]);
+    await settle();
+    expect(target.textContent).toContain('Next Season Show');
+    expect(target.textContent).not.toContain('First Season Show');
     unmount(component);
   });
 });

@@ -51,4 +51,16 @@ describe('HistoryView', () => {
     await settle();
     expect(shown()).toBe(60);
   });
+
+  it('offers no more once everything is shown, also when reopened', async () => {
+    rows = newest(60);
+    createClassComponent({
+      component: HistoryView,
+      target: document.getElementById('app')!,
+      props: { entries: newest(60) as never, offset: 60, hasMore: false },
+    });
+    await settle();
+    expect(shown()).toBe(60);
+    expect(document.body.textContent).not.toMatch(/load more/i);
+  });
 });

@@ -11,6 +11,7 @@
     type CalendarEntry, type AniListSyncStatus, type EngineEvent,
   } from './api';
   import { episodeMarker } from './calendarUi';
+  import { downloadLabel, downloads, downloadsFailed, findDownload, startDownloadPolling } from './downloads';
   import { airedAgoShort, isSameLocalDay, syncPill, todayRowLabel } from './homeUi';
   import RecognitionCard from './RecognitionCard.svelte';
   import SonarrAddDialog from './SonarrAddDialog.svelte';
@@ -156,10 +157,11 @@
     ticker = setInterval(() => { now = Math.floor(Date.now() / 1000); }, 1000);
   });
   onDestroy(() => clearInterval(ticker));
+  onMount(startDownloadPolling);
 
   // Watching an episode or a library scan changes every section; refresh then.
   function reloadOnEngineEvents(evs: EngineEvent[]) {
-    if (evs?.some((e) => 'ProgressAdvanced' in e || 'LibraryUpdated' in e)) void load(true);
+    if (evs?.some((e) => 'ProgressAdvanced' in e || 'LibraryUpdated' in e || 'ListChanged' in e)) void load(true);
   }
   $: reloadOnEngineEvents(events);
 
@@ -270,7 +272,7 @@
     {:else}
       <div class="today-list">
         {#each todayEntries as entry (`${entry.anime_id}:${entry.next_episode}:${entry.airing_at}`)}
-          {@const marker = episodeMarker(entry, now)}
+          {@const marker = episodeMarker(entry, now, !!findDownload($downloads, entry.anime_id, entry.next_episode))}
           <button class="today-row" on:click={() => select(entry.anime_id)}>
             <span class="dot {marker}"></span>
             <span class="today-title">{entry.title}</span>
@@ -283,6 +285,27 @@
       </div>
     {/if}
   </section>
+
+  {#if $downloads.length > 0 || ($downloadsFailed && sonarrConnected)}
+    <section data-testid="downloads">
+      <h3>Downloading <span class="count">from Sonarr</span></h3>
+      {#if $downloads.length === 0}
+        <p class="muted">Sonarr didn't answer, so its downloads can't be shown right now.</p>
+      {:else}
+        <div class="today-list">
+          {#each $downloads as d}
+            <button class="today-row" on:click={() => select(d.anime_id)}>
+              <span class="dot downloading"></span>
+              <span class="today-title">{d.title}</span>
+              {#if d.episode != null}<span class="today-ep">Ep {d.episode}</span>{/if}
+              <span class="bar dl-bar"><i style="width: {d.percent}%"></i></span>
+              <span class="when" class:attention={d.state === 'attention'}>{downloadLabel(d)}</span>
+            </button>
+          {/each}
+        </div>
+      {/if}
+    </section>
+  {/if}
 
   <div class="cols">
     <section data-testid="ready-to-watch">
@@ -323,6 +346,7 @@
         <div class="missing-list">
           {#each missingEntries as entry (`${entry.anime_id}:${entry.next_episode}`)}
             {@const state = fetchState[`${entry.anime_id}:${entry.next_episode}`]}
+            {@const download = findDownload($downloads, entry.anime_id, entry.next_episode)}
             <div
               class="missing-row"
               role="button"
@@ -330,11 +354,13 @@
               on:click={() => select(entry.anime_id)}
               on:keydown={activateOnKey(() => select(entry.anime_id))}
             >
-              <span class="dot missing"></span>
+              <span class="dot {download ? 'downloading' : 'missing'}"></span>
               <span class="missing-title">{entry.title}</span>
               {#if entry.next_episode}<span class="missing-ep">Ep {entry.next_episode}</span>{/if}
               {#if entry.airing_at != null}<span class="aired-ago">{airedAgoShort(entry.airing_at, now)}</span>{/if}
-              {#if sonarrConnected && entry.next_episode}
+              {#if download}
+                <span class="when">{download.state === 'downloading' ? `${download.percent}%` : downloadLabel(download)}</span>
+              {:else if sonarrConnected && entry.next_episode}
                 <button
                   class="get-btn"
                   class:sent={state === 'sent'}
@@ -447,6 +473,9 @@
   .today-row:hover, .missing-row:hover { border-color: rgba(var(--color-accent-rgb),0.3); }
   .dot { width: 0.5rem; height: 0.5rem; border-radius: 50%; flex-shrink: 0; box-sizing: border-box; }
   .dot.have { background: var(--color-success); }
+  .dot.downloading { background: var(--color-accent); }
+  .when.attention { color: var(--color-warning); border-color: rgba(var(--color-warning-rgb),0.4); }
+  .dl-bar { flex: 0 1 8rem; min-width: 2rem; }
   .dot.missing { background: transparent; border: 1.5px solid var(--color-warning); }
   .dot.future { background: rgba(var(--color-accent-rgb),0.25); }
   .today-title, .missing-title { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

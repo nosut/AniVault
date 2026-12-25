@@ -283,3 +283,18 @@ async fn retrying_the_calendar_rebuilds_it_instead_of_serving_the_cache() {
     anivault_core::commands::refresh_calendar_inner(&state).await.unwrap();
     assert!(state.problems.current().is_empty());
 }
+
+#[test]
+fn backups_are_listed_newest_first_with_the_copies_made_before_a_restore() {
+    use anivault_core::engine::migration::backup::list_backups;
+    let dir = std::env::temp_dir().join(format!("anivault-list-backups-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["a.db", "a.db-wal", "a.db.backup.100", "a.db.pre-restore.300", "a.db.backup.200", "a.db.backup.mine", "b.db.backup.400"] {
+        std::fs::write(dir.join(name), b"12345").unwrap();
+    }
+    let found = list_backups(dir.join("a.db").to_str().unwrap());
+    let summary: Vec<_> = found.iter().map(|b| (b.taken_at, b.before_restore, b.size_bytes)).collect();
+    assert_eq!(summary, [(300, true, 5), (200, false, 5), (100, false, 5)]);
+    assert!(found[1].path.ends_with("a.db.backup.200"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}

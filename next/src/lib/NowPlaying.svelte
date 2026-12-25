@@ -5,6 +5,7 @@
   import { createEventDispatcher, onMount, onDestroy } from 'svelte';
   import { confirmIdentification, setTrackingEnabled, type EngineEvent, type PlaybackDetectedEvent } from './api';
   import { playFile } from './notify';
+  import { askWhichShow } from './nowTracking';
   import { buildEpisodeTiles, playbackControls, type EpisodeTile } from './episodePlayback';
   import {
     currentShow,
@@ -191,6 +192,9 @@
           Replay
         </button>
       </div>
+      {#if playing != null}
+        <button type="button" class="np-open" on:click={() => show && askWhichShow(status, { animeId: show.animeId, title: showTitle(show.detail) })}>Not this show?</button>
+      {/if}
       <button type="button" class="np-open" on:click={() => dispatch('open')}>Open Now Playing →</button>
     </div>
   {/if}
@@ -233,7 +237,10 @@
         {/each}
       </div>
     {:else if lastPlaybackEvent}
-      <p class="np-idle">No library matches found. Import your library from AniList first.</p>
+      <p class="np-idle">No match in your library.</p>
+    {/if}
+    {#if status.watching.file_path}
+      <button type="button" class="np-open" on:click={() => askWhichShow(status, null)}>Choose show and episode…</button>
     {/if}
   {:else if !show && status.active}
     <p class="np-idle" aria-live="polite">Waiting for playback…</p>

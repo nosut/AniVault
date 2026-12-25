@@ -117,7 +117,7 @@ export function noteEngineEvents(events: EngineEvent[]) {
   const show = get(currentShow);
   if (!show) return;
   for (const ev of events) {
-    if ('ProgressAdvanced' in ev && ev.ProgressAdvanced.anime_id === show.animeId) {
+    if ('ListChanged' in ev || ('ProgressAdvanced' in ev && ev.ProgressAdvanced.anime_id === show.animeId)) {
       void loadShow(show.animeId);
       return;
     }

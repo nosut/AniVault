@@ -284,3 +284,13 @@ async fn file_index_anime_id_index_exists_after_migration() {
         "expected idx_file_index_anime_id to exist after migrate()"
     );
 }
+
+#[tokio::test]
+async fn every_connection_to_a_file_database_uses_wal_without_a_disk_flush_per_write() {
+    let path = std::env::temp_dir().join(format!("anivault-wal-{}.db", std::process::id()));
+    let storage = Storage::connect(&anivault_core::engine::runtime::sqlite_url_for_path(&path)).await.unwrap();
+    assert_eq!(storage.journal_mode().await.unwrap(), "wal");
+    assert_eq!(storage.synchronous().await.unwrap(), 1);
+    storage.close().await;
+    std::fs::remove_file(&path).ok();
+}

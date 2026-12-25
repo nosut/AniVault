@@ -93,6 +93,7 @@ pub fn run() {
             engine::library_watcher::spawn_library_scan_worker(&state);
             engine::library_watcher::spawn_library_watcher(&state);
             engine::sonarr_sync_worker::spawn_sonarr_sync_worker(&state);
+            engine::anilist_pull_worker::spawn_anilist_pull_worker(&state);
 
             // Auto-start playback tracking on launch unless the user disabled it.
             {
@@ -308,6 +309,13 @@ pub fn run() {
             commands::set_known_files_ignored,
             commands::delete_known_files,
             commands::unmap_known_files,
+            commands::restore_unmapped_files,
+            commands::list_backups,
+            commands::get_download_queue,
+            commands::track_as,
+            commands::find_unlisted_show,
+            commands::dismiss_unlisted_show,
+            commands::notify_unlisted_show,
             commands::pick_folder,
             commands::export_database_to_file,
             commands::import_database_from_file,

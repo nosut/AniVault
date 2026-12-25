@@ -198,21 +198,27 @@ pub fn guess_episode(file_path: Option<&str>, window_title: Option<&str>) -> Opt
 const AUTO_CONFIRM_THRESHOLD: u8 = 80;
 
 /// The library episode a scan result confidently shows.
-struct Confident {
-    anime_id: i64,
+pub(crate) struct Confident {
+    pub(crate) anime_id: i64,
     confidence: u8,
     /// 0 when nothing says which episode it is.
-    episode: i32,
+    pub(crate) episode: i32,
 }
 
 /// Recognize what a player is showing. The match is confident for a file
 /// already mapped (known_file), or a fresh candidate at/above the threshold.
-async fn identify(
+pub(crate) async fn identify(
     state: &EngineState,
-    result: &ScanResult,
+    fp: &str,
+    window_title: Option<&str>,
 ) -> anyhow::Result<(crate::engine::matcher::RecognitionResult, Option<Confident>)> {
-    let fp = result.file_path.as_deref().unwrap_or("");
-    let recognition = recognize_file(fp, result.window_title.as_deref(), &state.storage).await?;
+    let mut recognition = recognize_file(fp, window_title, &state.storage).await?;
+    // The user already said what this is, and there was no file to map.
+    if let Some((anime_id, episode)) = crate::engine::now_tracking::corrected_title(state, fp) {
+        recognition.known_file = true;
+        recognition.known_episode = Some(episode);
+        return Ok((recognition, Some(Confident { anime_id, confidence: 100, episode })));
+    }
     let Some((anime_id, confidence)) = recognition
         .candidates
         .first()
@@ -231,7 +237,7 @@ async fn identify(
             let name = std::path::Path::new(fp)
                 .file_name()
                 .and_then(|n| n.to_str())
-                .or(result.window_title.as_deref())
+                .or(window_title)
                 .unwrap_or(fp);
             crate::engine::parser::parse_filename(name, None)
                 .map(|p| p.episode_number)
@@ -265,7 +271,7 @@ pub async fn pick_player(
     let mut in_library = None;
     let mut names_episode = None;
     for (i, player) in players.iter().enumerate() {
-        let Ok((recognition, confident)) = identify(state, player).await else {
+        let Ok((recognition, confident)) = identify(state, player.file_path.as_deref().unwrap_or(""), player.window_title.as_deref()).await else {
             continue;
         };
         if let Some(c) = confident.filter(|c| c.episode > 0) {
@@ -289,7 +295,7 @@ pub async fn process_scan_result(
     should_record: impl FnOnce(&SessionKey) -> bool,
 ) -> anyhow::Result<Option<SessionKey>> {
     let fp = result.file_path.as_deref().unwrap_or("");
-    let (recognition, confident) = identify(state, &result).await?;
+    let (recognition, confident) = identify(state, fp, result.window_title.as_deref()).await?;
 
     let mut session_key: Option<SessionKey> = None;
 
@@ -320,7 +326,9 @@ pub async fn process_scan_result(
             // only if `fp` is a real path. mpv/VLC provide only the window title,
             // which must never be stored as a file key (it would shadow the real
             // mapping and pin progress to the wrong entry).
-            if !recognition.known_file && crate::engine::matcher::looks_like_path(fp) {
+            // Not before it counts as watched: a file opened by mistake, or
+            // guessed wrong, must not leave a mapping behind.
+            if record && !recognition.known_file && crate::engine::matcher::looks_like_path(fp) {
                 let _ = state
                     .storage
                     .upsert_file_index(
@@ -356,6 +364,7 @@ pub async fn process_scan_result(
                 .await
                 // Already on the problem board; tracking carries on.
                 .ok();
+                crate::engine::now_tracking::recorded_from(state, fp);
             }
         }
     }
@@ -421,12 +430,19 @@ async fn record_progress_inner(
 
     // A failed read must not count as "no progress yet": that would add a
     // duplicate history row and flip a Completed show back to Watching.
-    let old_entry = state.storage.get_list_entry(anime_id).await?;
+    let old_entry = state.storage.get_list_entry_full(anime_id).await?;
     let old_episode = old_entry.as_ref().map(|e| e.watched_episodes).unwrap_or(0);
-    let old_status = old_entry.map(|e| e.status);
+    let old_status = old_entry.as_ref().map(|e| e.status.clone());
+    // Kept so "Not this show?" can put things back.
+    let remember = |history_id: Option<i64>, previous| {
+        state.corrections().last_recorded =
+            Some(crate::engine::now_tracking::Recorded { file: String::new(), anime_id, episode, previous, history_id });
+    };
 
     if episode <= old_episode {
-        record_rewatch(state, anime_id, episode, player, path, source, now).await?;
+        if let Some(id) = record_rewatch(state, anime_id, episode, player, path, source, now).await? {
+            remember(Some(id), old_entry);
+        }
         return Ok(false);
     }
 
@@ -437,18 +453,23 @@ async fn record_progress_inner(
     // Progress is saved from here on; a failure below is reported but still
     // lets the rest (AniList sync, the toast) go ahead.
     let mut complete = true;
-    if let Err(e) = state
+    let history_id = match state
         .storage
         .append_watch_history(anime_id, episode, path, player, source, now)
         .await
     {
-        state.problems.report(
-            crate::engine::problems::area::PROGRESS,
-            "Your progress was saved, but this episode couldn't be added to your watch history.",
-            e,
-        );
-        complete = false;
-    }
+        Ok(id) => Some(id),
+        Err(e) => {
+            state.problems.report(
+                crate::engine::problems::area::PROGRESS,
+                "Your progress was saved, but this episode couldn't be added to your watch history.",
+                e,
+            );
+            complete = false;
+            None
+        }
+    };
+    remember(history_id, old_entry);
     // Auto-complete when playback reaches the episode cap.
     if let Err(e) = state.storage.auto_complete_if_capped(anime_id).await {
         state.problems.report(
@@ -480,7 +501,7 @@ async fn record_progress_inner(
 /// Add a history row for an episode at or below progress, so the latest watch
 /// (which the Continue / Up next logic reads) follows a rewatch. Progress is
 /// untouched. Scan ticks repeat every few seconds, so a row is only added when
-/// the newest one for the show is a different episode.
+/// the newest one for the show is a different episode. Returns the new row.
 async fn record_rewatch(
     state: &EngineState,
     anime_id: i64,
@@ -489,19 +510,19 @@ async fn record_rewatch(
     path: Option<&str>,
     source: &str,
     now: i64,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<i64>> {
     let latest = state
         .storage
         .list_recent_watch_history_for_anime(anime_id, 1)
         .await?;
     if latest.first().is_some_and(|h| h.episode == episode) {
-        return Ok(());
+        return Ok(None);
     }
-    state
+    let id = state
         .storage
         .append_watch_history(anime_id, episode, path, player, source, now)
         .await?;
-    Ok(())
+    Ok(Some(id))
 }
 
 /// Show a desktop toast when playback auto-advances an episode. Respects the

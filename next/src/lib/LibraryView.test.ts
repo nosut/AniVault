@@ -53,7 +53,7 @@ vi.mock('./dropCleanup', async (importOriginal) => ({
 
 import { createClassComponent } from 'svelte/legacy';
 import LibraryView from './LibraryView.svelte';
-import { searchLibrary, deleteAnime, getUnmonitoredAnimeIds } from './api';
+import { searchLibrary, updateListEntry, deleteAnime, getUnmonitoredAnimeIds } from './api';
 import { offerRemovalCleanup, requestRemonitor } from './dropCleanup';
 import { resetPrefs, setPref } from './prefs';
 
@@ -368,5 +368,84 @@ describe('LibraryView completed shows', () => {
     for (const b of document.querySelectorAll<HTMLButtonElement>('tr.data-row [aria-label="Decrease"]')) b.click();
     await settle();
     expect([...document.querySelectorAll('tr.data-row .title-text')].map((n) => n.textContent?.trim())).toEqual(['Counted Past The End']);
+  });
+});
+
+describe('LibraryView hidden shows and playback', () => {
+  let component: { $destroy: () => void; $set: (p: object) => void } | undefined;
+  const mount = () => {
+    component = createClassComponent({ component: LibraryView, target: document.getElementById('app')! });
+  };
+
+  beforeEach(() => {
+    document.body.innerHTML = '<div id="app"></div>';
+    resetPrefs();
+    setPref('anivault-library-filter', 'watching');
+    vi.mocked(searchLibrary).mockImplementation(async (_q, status) => (
+      status === 'dropped' ? [{ ...entry(2, 'Dropped One', 'FINISHED'), status: 'dropped' }]
+        : [{ ...entry(1, 'Watching One', 'RELEASING'), status: 'watching' }]
+    ) as never);
+  });
+  afterEach(async () => {
+    document.querySelectorAll<HTMLInputElement>('.data-row .col-check input').forEach((b) => { if (b.checked) b.click(); });
+    await settle();
+    component?.$destroy();
+  });
+
+  it('unticks shows that the chosen tab does not list', async () => {
+    mount();
+    await settle();
+    document.querySelector<HTMLInputElement>('input[aria-label="Select Watching One"]')!.click();
+    await settle();
+    [...document.querySelectorAll<HTMLButtonElement>('.status-tab')].find((b) => b.textContent!.includes('Dropped'))!.click();
+    await settle();
+    expect(document.querySelector('.batch-bar')).toBeNull();
+  });
+
+  it('lists a show that playback just moved to Watching', async () => {
+    mount();
+    await settle();
+    vi.mocked(searchLibrary).mockResolvedValue([
+      { ...entry(1, 'Watching One', 'RELEASING'), status: 'watching' },
+      { ...entry(3, 'Just Started', 'RELEASING'), status: 'watching' },
+    ] as never);
+    component!.$set({ events: [{ StatusChanged: { anime_id: 3, title: 'Just Started', from: 'plan_to_watch', to: 'watching' } }] });
+    await settle();
+    expect(document.body.textContent).toContain('Just Started');
+  });
+
+  it('reloads when the list changed in the background', async () => {
+    mount();
+    await settle();
+    vi.mocked(searchLibrary).mockClear();
+    component!.$set({ events: [{ ListChanged: {} }] });
+    await settle();
+    expect(searchLibrary).toHaveBeenCalled();
+  });
+
+  it('clears the selection from the batch bar', async () => {
+    mount();
+    await settle();
+    document.querySelector<HTMLInputElement>('input[aria-label="Select Watching One"]')!.click();
+    await settle();
+    [...document.querySelectorAll<HTMLButtonElement>('.batch-bar button')].find((b) => b.textContent!.trim() === 'Clear')!.click();
+    await settle();
+    expect(document.querySelector('.batch-bar')).toBeNull();
+  });
+
+  it('sets a status from the right-click menu', async () => {
+    mount();
+    await settle();
+    vi.mocked(updateListEntry).mockClear();
+    document.querySelector('.data-row')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    await settle();
+    const item = (text: string) => [...document.querySelectorAll<HTMLButtonElement>('.ctx-item')].find((b) => b.textContent!.trim().startsWith(text))!;
+    expect(item('Full details')).toBeTruthy();
+    item('Set status').click();
+    await settle();
+    item('On Hold').click();
+    await settle();
+    expect(updateListEntry).toHaveBeenCalledWith(1, { status: 'on_hold' });
+    expect(document.querySelector('.ctx-menu')).toBeNull();
   });
 });

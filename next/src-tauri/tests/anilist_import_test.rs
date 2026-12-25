@@ -52,3 +52,17 @@ fn a_show_being_rewatched_on_anilist_imports_as_watching() {
     assert_eq!(anivault_core::engine::anilist::import::local_status("REPEATING"), "watching");
     assert_eq!(anivault_core::engine::anilist::import::local_status("PLANNING"), "plan_to_watch");
 }
+
+#[tokio::test]
+async fn progress_still_waiting_to_sync_is_not_overwritten() {
+    let storage = Tests::new_in_memory().await;
+    storage.upsert_anime(1, r#"{"romaji":"Cowboy Bebop"}"#, 26, None, 500).await.unwrap();
+    storage.upsert_list_entry_full(1, "watching", 6, None, "", 500, 0).await.unwrap();
+    let row = storage.queue_sync(1, "anilist", "update", "{}", 500).await.unwrap();
+
+    assert!(!merge_entry(&storage, 1, "watching", Some(4), Some(90), "", 2000).await.unwrap());
+    assert_eq!(storage.get_list_entry(1).await.unwrap().unwrap().watched_episodes, 6);
+
+    storage.delete_sync_rows_for_anime(1, "anilist", row).await.unwrap();
+    assert!(merge_entry(&storage, 1, "watching", Some(4), Some(90), "", 2000).await.unwrap());
+}

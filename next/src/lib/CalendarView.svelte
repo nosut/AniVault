@@ -6,6 +6,7 @@
   import { onMount, onDestroy, createEventDispatcher } from 'svelte';
   import { getCalendar, getLibraryStats, type CalendarEntry, type LibraryStats } from './api';
   import { episodeMarker, entryLabel, markerLabels } from './calendarUi';
+  import { downloads, findDownload, startDownloadPolling } from './downloads';
   import { ChevronLeft, ChevronRight } from 'lucide-svelte';
 
   const dispatch = createEventDispatcher<{ select: { anime_id: number } }>();
@@ -183,6 +184,7 @@
     ticker = setInterval(() => { now = Math.floor(Date.now() / 1000); }, 1000);
   });
   onDestroy(() => clearInterval(ticker));
+  onMount(startDownloadPolling);
 </script>
 
 <div class="calendar-view">
@@ -224,7 +226,8 @@
         <div class="cal-day-cell" class:today={isToday(d)} class:has-entries={dayEntries.length > 0}>
           <span class="cal-day-num">{d}</span>
           {#each dayEntries as entry}
-            {@const marker = episodeMarker(entry, now)}
+            {@const download = findDownload($downloads, entry.anime_id, entry.next_episode)}
+            {@const marker = episodeMarker(entry, now, !!download)}
             <div
               class="cal-day-entry"
               class:watched={entry.watched}
@@ -239,7 +242,7 @@
               on:focus={(e) => showTipAt(entry, e.currentTarget)}
               on:blur={hideTip}
             >
-              <span class="ep-dot {marker}" title={markerLabels[marker]}></span>
+              <span class="ep-dot {marker}" title={download ? `${markerLabels[marker]}, ${download.percent}%` : markerLabels[marker]}></span>
               <span class="cal-entry-title">{entry.title}</span>
               {#if entry.next_episode}
                 <span class="cal-entry-ep">Ep{entry.next_episode}</span>
@@ -278,7 +281,7 @@
                 <div class="agenda-info">
                   <span class="agenda-title">{e.title}</span>
                   <span class="agenda-sub">
-                    {#if e.next_episode}Ep {e.next_episode} · {/if}{#if e.airing_at}{timeLabel(e.airing_at)}{/if}
+                    {#if e.next_episode}Ep {e.next_episode} · {/if}{#if e.airing_at}{timeLabel(e.airing_at)}{/if}{#if findDownload($downloads, e.anime_id, e.next_episode)} · Downloading {findDownload($downloads, e.anime_id, e.next_episode)?.percent}%{/if}
                   </span>
                 </div>
                 {#if e.watched}
@@ -308,6 +311,9 @@
         {#if tip.entry.next_episode}Episode {tip.entry.next_episode}{/if}
         {#if tip.entry.episode_count} / {tip.entry.episode_count}{/if}
       </p>
+      {#if findDownload($downloads, tip.entry.anime_id, tip.entry.next_episode)}
+        <p class="tip-meta">Downloading, {findDownload($downloads, tip.entry.anime_id, tip.entry.next_episode)?.percent}%</p>
+      {/if}
       {#if tip.entry.watched}
         <p class="tip-watched">✓ Watched</p>
       {/if}
@@ -349,6 +355,7 @@
   .cal-day-entry { display: flex; align-items: center; gap: 0.28rem; justify-content: space-between; font-size: 0.65rem; padding: 0.1rem 0; overflow: hidden; cursor: pointer; }
   .ep-dot { flex-shrink: 0; width: 0.4rem; height: 0.4rem; border-radius: 50%; box-sizing: border-box; }
   .ep-dot.have { background: var(--color-success); }
+  .ep-dot.downloading { background: var(--color-accent); }
   .ep-dot.missing { background: transparent; border: 1.5px solid var(--color-warning); }
   .ep-dot.future { background: rgba(var(--color-accent-rgb), 0.25); }
   .ep-check { flex-shrink: 0; color: var(--color-success); font-size: 0.62rem; line-height: 1; margin-left: 0.15rem; }

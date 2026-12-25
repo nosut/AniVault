@@ -241,3 +241,76 @@ async fn sonarr_calendar_sends_a_later_cour_to_its_own_entry() {
 async fn sonarr_calendar_leaves_out_an_episode_number_it_cant_tell() {
     assert_eq!(sonarr_calendar(2, 5).await, vec![(10, None)]);
 }
+
+#[tokio::test]
+async fn opening_shows_reuses_the_series_list_until_sonarr_is_changed() {
+    use anivault_core::commands::{get_sonarr_coverage_for_inner, get_sonarr_coverage_inner, set_sonarr_monitored_inner};
+    let lists = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = lists.clone();
+    let url = stub_sonarr(move |path| {
+        if path.ends_with("/series") {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        if path.ends_with("/series/1") {
+            return r#"{"id":1,"title":"Tagged","monitored":true}"#.into();
+        }
+        tagged_library(path)
+    })
+    .await;
+    let state = fresh_test_state().await;
+    let key = anivault_core::engine::secrets::protect_secret("key").unwrap();
+    state.storage.set_setting("sonarr.url", &serde_json::to_string(&url).unwrap(), 1).await.unwrap();
+    state.storage.set_setting("sonarr.api_key", &key, 1).await.unwrap();
+    let count = || lists.load(std::sync::atomic::Ordering::SeqCst);
+
+    get_sonarr_coverage_for_inner(&state, 1).await.unwrap();
+    get_sonarr_coverage_for_inner(&state, 2).await.unwrap();
+    assert_eq!(count(), 1);
+    set_sonarr_monitored_inner(&state, 1, false, false).await.unwrap();
+    get_sonarr_coverage_for_inner(&state, 1).await.unwrap();
+    assert_eq!(count(), 2, "a change in Sonarr is picked up");
+    // The coverage list in Settings always asks Sonarr.
+    get_sonarr_coverage_inner(&state).await.unwrap();
+    assert_eq!(count(), 3);
+}
+
+#[tokio::test]
+async fn the_download_queue_lists_tracked_shows_with_their_progress() {
+    let url = stub_sonarr(|path| {
+        if path.contains("/queue") {
+            return r#"{"records":[
+              {"seriesId":1,"episodeId":11,"size":1000,"sizeleft":250,"timeleft":"00:01:30","status":"downloading","trackedDownloadState":"downloading","episode":{"id":11,"seriesId":1,"seasonNumber":1,"episodeNumber":4}},
+              {"seriesId":1,"episodeId":12,"size":0,"sizeleft":0,"status":"queued","episode":{"id":12,"seriesId":1,"seasonNumber":1,"episodeNumber":5}},
+              {"seriesId":1,"episodeId":13,"size":10,"sizeleft":0,"timeleft":"1.02:00:00","status":"completed","trackedDownloadState":"importBlocked","episode":{"id":13,"seriesId":1,"seasonNumber":1,"episodeNumber":6}},
+              {"seriesId":2,"episodeId":21,"size":10,"sizeleft":5,"status":"downloading","episode":{"id":21,"seriesId":2,"seasonNumber":1,"episodeNumber":1}}]}"#
+                .into();
+        }
+        tagged_library(path)
+    })
+    .await;
+    let state = fresh_test_state().await;
+    assert!(anivault_core::commands::get_download_queue_inner(&state).await.unwrap().is_empty(), "not connected");
+    let key = anivault_core::engine::secrets::protect_secret("key").unwrap();
+    state.storage.set_setting("sonarr.url", &serde_json::to_string(&url).unwrap(), 1).await.unwrap();
+    state.storage.set_setting("sonarr.api_key", &key, 1).await.unwrap();
+    state.storage.upsert_anime(9, r#"{"romaji":"Tagged"}"#, 12, Some("p.jpg"), 1).await.unwrap();
+    import_from(&url, &state).await.unwrap();
+
+    let queue = anivault_core::commands::get_download_queue_inner(&state).await.unwrap();
+    let summary: Vec<_> = queue.iter().map(|d| (d.anime_id, d.episode, d.percent, d.state.as_str(), d.seconds_left)).collect();
+    assert_eq!(summary, [
+        (9, Some(4), 75, "downloading", Some(90)),
+        (9, Some(5), 0, "queued", None),
+        (9, Some(6), 100, "attention", Some(93_600)),
+    ]);
+    assert_eq!((queue[0].title.as_str(), queue[0].image_url.as_deref()), ("Tagged", Some("p.jpg")));
+}
+
+/// Sonarr's episode list failing once must not leave a download unnumbered
+/// for as long as a real answer is kept.
+#[test]
+fn a_download_that_could_not_be_placed_is_looked_up_again_soon() {
+    use anivault_core::commands::keep_queue_place;
+    assert_eq!(keep_queue_place(true).as_secs(), 600);
+    assert_eq!(keep_queue_place(false).as_secs(), 60);
+}

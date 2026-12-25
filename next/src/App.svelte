@@ -23,6 +23,9 @@
   import SeasonView from './lib/SeasonView.svelte';
   import SearchView from './lib/SearchView.svelte';
   import DropCleanupDialog from './lib/DropCleanupDialog.svelte';
+  import AddShowPrompt from './lib/AddShowPrompt.svelte';
+  import WrongShowDialog from './lib/WrongShowDialog.svelte';
+  import { correction, noteWatching } from './lib/nowTracking';
   import ResumeSonarrDialog from './lib/ResumeSonarrDialog.svelte';
   import { cleanupApplied, cleanupQueue, noteStatusChanges } from './lib/dropCleanup';
   import { loadStartPage } from './lib/startPage';
@@ -346,6 +349,7 @@
   function handleDetailSelect(event: CustomEvent<{ anime_id: number }>) {
     detailAnimeId = event.detail.anime_id;
     currentView = 'detail';
+    if (contentEl) contentEl.scrollTop = 0;
   }
 
   // Where the Now Playing page's Back button returns to. Kept apart from
@@ -377,6 +381,7 @@
     if (step.open) openNowPlaying();
   });
   onDestroy(unsubscribeAutoOpen);
+  onDestroy(trackingStatus.subscribe((status) => void noteWatching(status, Date.now())));
 
   function handleDetailBack() {
     currentView = previousView;
@@ -545,7 +550,7 @@
     <svelte:boundary onerror={onPageCrash}>
     {#if seasonEverOpened}
       <div class="season-view-slot" style={currentView === 'season' ? 'display: contents' : 'display: none'}>
-        <SeasonView on:select={handleSelect} />
+        <SeasonView active={currentView === 'season'} on:select={handleSelect} />
       </div>
     {/if}
     {#if currentView === 'dashboard'}
@@ -567,7 +572,11 @@
     {:else if currentView === 'stats'}
       <StatsView />
     {:else if currentView === 'detail' && detailAnimeId !== null}
-      <DetailView animeId={detailAnimeId} events={latestEvents} on:back={handleDetailBack} on:select={handleDetailSelect} />
+      <!-- Keyed: a related show gets a fresh page, so nothing on screen can
+           belong to the show before it while the buttons act on the new one. -->
+      {#key detailAnimeId}
+        <DetailView animeId={detailAnimeId} events={latestEvents} on:back={handleDetailBack} on:select={handleDetailSelect} />
+      {/key}
     {:else if currentView === 'nowplaying'}
       <NowPlayingView on:select={handleSelect} on:back={handleNowPlayingBack} />
     {:else if currentView === 'settings'}
@@ -608,6 +617,11 @@
         <button class="un-dismiss" aria-label="Dismiss" on:click={dismissUpNext}>×</button>
       </div>
     </div>
+  {/if}
+
+  <AddShowPrompt />
+  {#if $correction}
+    <WrongShowDialog request={$correction} on:close={() => correction.set(null)} />
   {/if}
 
   {#if $cleanupQueue[0]?.kind === 'drop' || $cleanupQueue[0]?.kind === 'remove' || $cleanupQueue[0]?.kind === 'cleanup'}

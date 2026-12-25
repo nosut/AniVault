@@ -264,3 +264,12 @@ async fn the_player_showing_a_library_episode_is_picked_over_an_idle_one() {
     assert_eq!(pick_player(&state, &players, Some(&session)).await, 2);
     assert_eq!(pick_player(&state, &players[..1], None).await, 0);
 }
+
+#[tokio::test]
+async fn a_file_is_mapped_only_once_it_counts_as_watched() {
+    let state = make_state().await;
+    state.storage.insert_minimal_anime(1, "Cowboy Bebop").await.unwrap();
+    let path = "D:/Anime/Cowboy Bebop - 01.mkv";
+    process_scan_result(&state, make_scan_result("mpv.exe", path, "Cowboy Bebop - 01"), |_| false).await.unwrap();
+    assert!(state.storage.get_file_index(path).await.unwrap().is_none());
+}

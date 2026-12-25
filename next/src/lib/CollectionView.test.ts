@@ -13,6 +13,7 @@ function show(anime_id: number, title: string) {
 vi.mock('./api', () => ({
   getCollection: vi.fn(),
   getEpisodeFiles: vi.fn(async () => []),
+  scanLibraryFolders: vi.fn(async () => {}),
   deleteAnime: vi.fn(async () => {}),
   updateListEntry: vi.fn(async () => {}),
   getSetting: vi.fn(async () => null),
@@ -22,7 +23,7 @@ vi.mock('./api', () => ({
 
 import { createClassComponent } from 'svelte/legacy';
 import CollectionView from './CollectionView.svelte';
-import { getCollection } from './api';
+import { getCollection, scanLibraryFolders } from './api';
 import { cleanupApplied } from './dropCleanup';
 import { resetPrefs } from './prefs';
 
@@ -67,5 +68,27 @@ describe('CollectionView after a clean-up', () => {
     await settle();
     expect(cards().map((c) => c.textContent)).not.toContain(expect.stringContaining('Cleaned'));
     expect(cards()).toHaveLength(2);
+  });
+
+  it('reloads when the list changed in the background', async () => {
+    vi.mocked(getCollection).mockResolvedValue([show(1, 'Kept')]);
+    const view = createClassComponent({ component: CollectionView, target: document.getElementById('app')!, props: { events: [] } });
+    component = view;
+    await settle();
+    vi.mocked(getCollection).mockClear();
+    view.$set({ events: [{ ListChanged: {} }] });
+    await settle();
+    expect(getCollection).toHaveBeenCalled();
+  });
+
+  it('can rescan from the right-click menu', async () => {
+    vi.mocked(getCollection).mockResolvedValue([show(1, 'Kept')]);
+    component = createClassComponent({ component: CollectionView, target: document.getElementById('app')! });
+    await settle();
+    document.querySelector('.poster-card')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    await settle();
+    [...document.querySelectorAll<HTMLButtonElement>('.ctx-item')].find((b) => b.textContent!.trim().startsWith('Rescan'))!.click();
+    await settle();
+    expect(scanLibraryFolders).toHaveBeenCalled();
   });
 });

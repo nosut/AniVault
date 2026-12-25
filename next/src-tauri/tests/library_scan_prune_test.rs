@@ -297,3 +297,31 @@ fn find_video_files_still_finds_nested_files_after_cycle_guard() {
     );
     assert!(errors.is_empty());
 }
+
+/// Folder links are followed, a link back up the tree doesn't loop, and a
+/// file reached only through a link is not pruned.
+#[tokio::test]
+async fn folder_links_are_followed_once() {
+    let base = std::env::temp_dir().join(format!("anivault-links-{}", std::process::id()));
+    let (lib, elsewhere) = (base.join("lib"), base.join("elsewhere"));
+    std::fs::create_dir_all(lib.join("Show")).unwrap();
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(lib.join("Show").join("Show - 01.mkv"), b"x").unwrap();
+    std::fs::write(elsewhere.join("Other - 01.mkv"), b"x").unwrap();
+    let link = |at: &std::path::Path, to: &std::path::Path| {
+        assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(at).arg(to).output().unwrap().status.success());
+    };
+    link(&lib.join("Linked"), &elsewhere);
+    link(&lib.join("Show").join("up"), &lib);
+
+    let storage = anivault_core::engine::storage::Tests::new_in_memory().await;
+    let dirs = [lib.to_string_lossy().to_string()];
+    for _ in 0..2 {
+        let report = anivault_core::engine::library_scanner::scan_specific_dirs(&storage, &dirs).await.unwrap();
+        assert_eq!((report.found, report.removed), (2, 0), "{:?}", report.errors);
+    }
+    // Links first, so the tree they point into isn't touched.
+    std::fs::remove_dir(lib.join("Linked")).unwrap();
+    std::fs::remove_dir(lib.join("Show").join("up")).unwrap();
+    std::fs::remove_dir_all(&base).unwrap();
+}

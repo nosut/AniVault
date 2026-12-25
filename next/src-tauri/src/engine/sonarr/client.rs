@@ -256,6 +256,60 @@ pub struct SonarrCalendarEntry {
     pub id: Option<i64>,
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SonarrQueueItem {
+    pub series_id: Option<i64>,
+    pub episode_id: Option<i64>,
+    /// The same fields as a calendar entry.
+    pub episode: Option<SonarrCalendarEntry>,
+    #[serde(default)]
+    pub size: f64,
+    #[serde(default)]
+    pub sizeleft: f64,
+    pub timeleft: Option<String>,
+    pub status: Option<String>,
+    pub tracked_download_state: Option<String>,
+}
+
+impl SonarrQueueItem {
+    pub fn percent(&self) -> i32 {
+        if self.size <= 0.0 {
+            return 0;
+        }
+        ((1.0 - self.sizeleft / self.size) * 100.0).round().clamp(0.0, 100.0) as i32
+    }
+
+    /// `downloading`, `queued`, `paused`, `importing` or `attention` (Sonarr
+    /// is stuck on it).
+    pub fn state(&self) -> &'static str {
+        match self.tracked_download_state.as_deref() {
+            Some("importBlocked" | "importFailed" | "failedPending" | "failed") => return "attention",
+            Some("importPending" | "importing" | "imported") => return "importing",
+            _ => {}
+        }
+        match self.status.as_deref() {
+            Some("failed" | "warning") => "attention",
+            Some("completed") => "importing",
+            Some("paused") => "paused",
+            Some("queued" | "delay" | "downloadClientUnavailable") => "queued",
+            _ => "downloading",
+        }
+    }
+
+    /// Sonarr's "hh:mm:ss" or "d.hh:mm:ss".
+    pub fn seconds_left(&self) -> Option<i64> {
+        let raw = self.timeleft.as_deref()?;
+        let (days, clock) = match raw.split_once('.') {
+            Some((d, rest)) if rest.contains(':') => (d.parse::<i64>().ok()?, rest),
+            _ => (0, raw),
+        };
+        let mut parts = clock.split(':').map(|p| p.split('.').next().unwrap_or(p).parse::<i64>());
+        let (h, m, s) = (parts.next()?.ok()?, parts.next()?.ok()?, parts.next()?.ok()?);
+        Some(days * 86_400 + h * 3600 + m * 60 + s)
+    }
+}
+
 impl SonarrClient {
     pub fn new(url: String, api_key: String) -> Self {
         let url = url.trim_end_matches('/').to_string();
@@ -365,6 +419,21 @@ impl SonarrClient {
             return Err(anyhow::anyhow!("Sonarr episodes HTTP {}: {}", status, body));
         }
         Ok(resp.json().await?)
+    }
+
+    /// What Sonarr is downloading or importing right now.
+    pub async fn fetch_queue(&self) -> anyhow::Result<Vec<SonarrQueueItem>> {
+        #[derive(serde::Deserialize)]
+        struct Page {
+            #[serde(default)]
+            records: Vec<SonarrQueueItem>,
+        }
+        let url = format!("{}/api/v3/queue?page=1&pageSize=200&includeEpisode=true", self.url);
+        let resp = self.http.get(&url).headers(self.headers()).send().await?;
+        if !resp.status().is_success() {
+            anyhow::bail!("Sonarr queue HTTP {}", resp.status());
+        }
+        Ok(resp.json::<Page>().await?.records)
     }
 
     /// Ask Sonarr to search its indexers for the given episodes.

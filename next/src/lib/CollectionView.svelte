@@ -1,15 +1,16 @@
 <script lang="ts">
   import ErrorNotice from './ErrorNotice.svelte';
-  import { playFile, showInFolder } from './notify';
+  import { playFile } from './notify';
   import { explainError, type ExplainedError } from './errors';
   import { getPref, setPref } from './prefs';
   import { activateOnKey } from './a11y';
   import { onMount, onDestroy } from 'svelte';
-  import { cleanupApplied, offerRemovalCleanup, requestCleanup, requestRemonitor, REMOVAL_NOTE } from './dropCleanup';
+  import { cleanupApplied, offerRemovalCleanup } from './dropCleanup';
   import { createEventDispatcher } from 'svelte';
   import {
     getCollection,
     getEpisodeFiles,
+    scanLibraryFolders,
     deleteAnime,
     updateListEntry,
     type CollectionEntry,
@@ -21,7 +22,9 @@
     isComplete,
     type CollectionFilter,
   } from './collectionUi';
-  import { Play, FolderOpen, Info, Trash2, ChevronRight, ChevronLeft, ChevronUp, ChevronDown, LayoutGrid, List, Eraser, Radar } from 'lucide-svelte';
+  import { Play, ChevronUp, ChevronDown, LayoutGrid, List } from 'lucide-svelte';
+
+  import ShowMenu from './ShowMenu.svelte';
 
   export let events: EngineEvent[] = [];
   // `loaded` fires after every load() settles, success or not, so App can
@@ -138,14 +141,14 @@
   function open(e: CollectionEntry) { dispatch('select', { anime_id: e.anime_id }); }
 
   // Reload when the file index or progress changes (mirrors LibraryView).
-  $: if (events && events.some((ev) => 'LibraryUpdated' in ev || 'ProgressAdvanced' in ev)) void load();
+  $: if (events && events.some((ev) => 'LibraryUpdated' in ev || 'ProgressAdvanced' in ev || 'ListChanged' in ev)) void load();
 
   // Right-click context menu.
   let ctxMenu: { x: number; y: number; entry: CollectionEntry } | null = null;
 
   async function openContextMenu(e: MouseEvent, entry: CollectionEntry) {
     e.preventDefault();
-    ctxMenu = { x: Math.min(e.clientX, window.innerWidth - 240), y: Math.min(e.clientY, window.innerHeight - 320), entry };
+    ctxMenu = { x: e.clientX, y: e.clientY, entry };
     // Lazy-load this anime's full file list on demand — only the series being
     // right-clicked, not the whole collection (see load()).
     if (!episodeFilesMap.has(entry.anime_id)) {
@@ -156,53 +159,7 @@
       } catch { /* ignore */ }
     }
   }
-  function closeContextMenu() { ctxMenu = null; }
-
-  function ctxFiles(): { ep: number; path: string }[] {
-    if (!ctxMenu) return [];
-    return (episodeFilesMap.get(ctxMenu.entry.anime_id) ?? [])
-      .map((f) => ({ ep: f.episode ?? 0, path: f.file_path }))
-      .filter((f) => f.ep > 0)
-      .sort((a, b) => a.ep - b.ep);
-  }
-  function playCtxPath(path: string) { playFile(path); closeContextMenu(); }
-  function ctxNextEp(): number | null {
-    const menu = ctxMenu;
-    if (!menu) return null;
-    const files = ctxFiles();
-    const f = files.find((x) => x.ep === menu.entry.watched_episodes + 1)
-      ?? files.find((x) => x.ep > menu.entry.watched_episodes);
-    return f ? f.ep : null;
-  }
-  function ctxPrevEp(): number | null {
-    const menu = ctxMenu;
-    if (!menu) return null;
-    const want = menu.entry.watched_episodes;
-    const f = ctxFiles().filter((x) => x.ep <= want).sort((a, b) => b.ep - a.ep)[0];
-    return f ? f.ep : null;
-  }
-  function playCtxEp(ep: number | null) {
-    if (ep == null) return;
-    const f = ctxFiles().find((x) => x.ep === ep);
-    if (f) playCtxPath(f.path);
-  }
-  function ctxOpenFolder() {
-    const first = ctxFiles()[0];
-    if (first) showInFolder(first.path);
-    closeContextMenu();
-  }
-  function ctxOpenDetails() {
-    if (!ctxMenu) return;
-    const entry = ctxMenu.entry;
-    closeContextMenu();
-    open(entry);
-  }
-  async function ctxSetStatus(status: string) {
-    if (!ctxMenu) return;
-    await setStatusFor(ctxMenu.entry, status);
-  }
   async function setStatusFor(entry: CollectionEntry, status: string) {
-    closeContextMenu();
     actionError = null;
     try {
       await updateListEntry(entry.anime_id, { status });
@@ -212,27 +169,19 @@
       actionError = { ...explainError(`"${entry.title}" couldn't be moved to ${label}.`, e), retry: () => setStatusFor(entry, status) };
     }
   }
-  function ctxCleanup() {
-    if (!ctxMenu) return;
-    const { anime_id, title } = ctxMenu.entry;
-    closeContextMenu();
-    requestCleanup([{ animeId: anime_id, title }]);
-  }
-  function ctxRemonitor() {
-    if (!ctxMenu) return;
-    const { anime_id, title } = ctxMenu.entry;
-    closeContextMenu();
-    requestRemonitor([{ animeId: anime_id, title }]);
-  }
-  async function ctxRemove() {
-    if (!ctxMenu) return;
-    await removeShow(ctxMenu.entry);
-  }
-  async function removeShow(entry: CollectionEntry) {
-    closeContextMenu();
+  async function rescanFor(entry: CollectionEntry) {
     actionError = null;
     try {
-      if (!(await offerRemovalCleanup([{ animeId: entry.anime_id, title: entry.title }]))) return;
+      await scanLibraryFolders();
+      await load();
+    } catch (e) {
+      actionError = { ...explainError(`The folders for "${entry.title}" couldn't be rescanned.`, e), retry: () => rescanFor(entry) };
+    }
+  }
+  async function removeShow(entry: CollectionEntry) {
+    actionError = null;
+    try {
+      if (!(await offerRemovalCleanup([{ animeId: entry.anime_id, title: entry.title }], true))) return;
       await deleteAnime(entry.anime_id);
       entries = entries.filter((e) => e.anime_id !== entry.anime_id);
     } catch (e) {
@@ -471,47 +420,23 @@
   {/if}
 
   {#if ctxMenu}
-    <div class="ctx-backdrop" on:click={closeContextMenu} on:contextmenu|preventDefault={closeContextMenu} role="presentation"></div>
-    <div class="ctx-menu" style="left: {ctxMenu.x}px; top: {ctxMenu.y}px;" role="menu">
-      <button class="ctx-item" role="menuitem" disabled={ctxNextEp() === null} on:click={() => playCtxEp(ctxNextEp())}>
-        <Play size={13} /> Play next{#if ctxNextEp() !== null} <span class="ctx-dim">Ep {ctxNextEp()}</span>{/if}
-      </button>
-      <button class="ctx-item" role="menuitem" disabled={ctxPrevEp() === null} on:click={() => playCtxEp(ctxPrevEp())}>
-        <ChevronLeft size={13} /> Play previous{#if ctxPrevEp() !== null} <span class="ctx-dim">Ep {ctxPrevEp()}</span>{/if}
-      </button>
-
-      <div class="ctx-sep"></div>
-      <button class="ctx-item" role="menuitem" disabled={ctxFiles().length === 0} on:click={ctxOpenFolder}>
-        <FolderOpen size={13} /> Open folder
-      </button>
-      <button class="ctx-item" role="menuitem" on:click={ctxOpenDetails}>
-        <Info size={13} /> Full details
-      </button>
-
-      <div class="ctx-sub">
-        <button class="ctx-item has-sub" role="menuitem">Set status <ChevronRight size={13} class="ctx-arrow" /></button>
-        <div class="ctx-submenu">
-          {#each STATUS_OPTIONS as opt (opt.value)}
-            <button class="ctx-item" role="menuitem" on:click={() => ctxSetStatus(opt.value)}>{opt.label}</button>
-          {/each}
-        </div>
-      </div>
-
-      <div class="ctx-sep"></div>
-      <button class="ctx-item" role="menuitem" on:click={ctxRemonitor}>
-        <Radar size={13} /> Monitor and search in Sonarr…
-      </button>
-      <button class="ctx-item" role="menuitem" on:click={ctxCleanup}>
-        <Eraser size={13} /> Clean up Sonarr and files…
-      </button>
-      <button class="ctx-item danger" role="menuitem" title={REMOVAL_NOTE} on:click={ctxRemove}>
-        <Trash2 size={13} /> Remove from library
-      </button>
-    </div>
+    {@const entry = ctxMenu.entry}
+    {#key ctxMenu}
+      <ShowMenu
+        x={ctxMenu.x}
+        y={ctxMenu.y}
+        show={entry}
+        files={episodeFilesMap.get(entry.anime_id) ?? []}
+        on:close={() => (ctxMenu = null)}
+        on:details={() => open(entry)}
+        on:status={(e) => setStatusFor(entry, e.detail)}
+        on:rescan={() => rescanFor(entry)}
+        on:remove={() => removeShow(entry)}
+      />
+    {/key}
   {/if}
 </div>
 
-<svelte:window on:keydown={(e) => e.key === 'Escape' && closeContextMenu()} />
 
 <style>
   .collection-view {
@@ -781,86 +706,6 @@
     50% { opacity: 0.4; }
   }
 
-  .ctx-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 40;
-  }
-
-  .ctx-menu {
-    position: fixed;
-    z-index: 41;
-    min-width: 11rem;
-    max-width: 16rem;
-    background: rgba(16, 21, 32, 0.98);
-    border: 1px solid rgba(var(--color-accent-rgb), 0.25);
-    border-radius: 10px;
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
-    padding: 0.35rem;
-    display: grid;
-    gap: 0.15rem;
-  }
-
-  .ctx-item {
-    display: flex;
-    align-items: center;
-    gap: 0.4rem;
-    width: 100%;
-    text-align: left;
-    border: none;
-    background: transparent;
-    color: var(--color-text);
-    font-family: var(--font-ui);
-    font-size: 0.82rem;
-    padding: 0.4rem 0.55rem;
-    border-radius: 6px;
-    cursor: pointer;
-    white-space: nowrap;
-  }
-
-  .ctx-item:hover:not(:disabled) {
-    background: rgba(var(--color-accent-rgb), 0.15);
-  }
-
-  .ctx-item:disabled {
-    opacity: 0.4;
-    cursor: default;
-  }
-
-  .ctx-item.danger { color: var(--color-danger-text); }
-  .ctx-item.danger:hover:not(:disabled) { background: rgba(var(--color-danger-rgb), 0.15); }
-
-  .ctx-dim { color: var(--color-muted); font-size: 0.75rem; }
-
-  .ctx-sep {
-    height: 1px;
-    background: rgba(var(--color-accent-rgb), 0.15);
-    margin: 0.25rem 0.3rem;
-  }
-
-  .ctx-sub { position: relative; }
-
-  .ctx-submenu {
-    display: none;
-    position: absolute;
-    left: 100%;
-    top: 0;
-    margin-left: 2px;
-    min-width: 8rem;
-    max-height: 18rem;
-    overflow-y: auto;
-    background: rgba(16, 21, 32, 0.99);
-    border: 1px solid rgba(var(--color-accent-rgb), 0.25);
-    border-radius: 10px;
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
-    padding: 0.35rem;
-    gap: 0.1rem;
-  }
-
-  .ctx-sub:hover .ctx-submenu,
-  .ctx-submenu:hover {
-    display: grid;
-  }
 
   /* .lib-header's sticky offset cancels out .content's padding (App.svelte) so the
      header sits flush with the viewport edge instead of leaving a gap above it. */

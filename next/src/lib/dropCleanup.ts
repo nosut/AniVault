@@ -161,6 +161,9 @@ export interface CleanupRequest {
   shows: CleanupShow[];
   /// Removal only: told whether to go ahead and remove the shows.
   settle?: (proceed: boolean) => void;
+  /// Removal only: ask even with nothing to clean up, for a removal the user
+  /// hasn't confirmed yet.
+  alwaysAsk?: boolean;
 }
 
 /// One status transition, as the engine's `StatusChanged` event reports it.
@@ -193,7 +196,7 @@ export function requestsFor(settings: CleanupSettings, changes: StatusChange[]):
 }
 
 /// Removing a show never touches the user's AniList list.
-export const REMOVAL_NOTE = 'Removed from AniVault only. Shows on your AniList list come back with the next import.';
+export const REMOVAL_NOTE = 'Removed from AniVault only, not from AniList. Import Library in Settings brings it back.';
 
 /// Prompts waiting to be shown; App.svelte renders the first and shifts it
 /// off when it closes.
@@ -203,11 +206,11 @@ export const cleanupQueue = writable<CleanupRequest[]>([]);
 /// show is gone AniVault can no longer find its Sonarr series or files, and an
 /// untouched series keeps downloading. Resolves true to go ahead with the
 /// removal, false if the user backed out. With nothing to clean up the dialog
-/// never shows and this resolves true.
-export function offerRemovalCleanup(shows: CleanupShow[]): Promise<boolean> {
+/// never shows and this resolves true, unless `alwaysAsk` is set.
+export function offerRemovalCleanup(shows: CleanupShow[], alwaysAsk = false): Promise<boolean> {
   if (shows.length === 0) return Promise.resolve(true);
   return new Promise((resolve) => {
-    cleanupQueue.update((q) => [...q, { kind: 'remove', status: 'removed', shows, settle: resolve }]);
+    cleanupQueue.update((q) => [...q, { kind: 'remove', status: 'removed', shows, settle: resolve, alwaysAsk }]);
   });
 }
 

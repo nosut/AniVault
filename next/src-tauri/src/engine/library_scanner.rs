@@ -805,14 +805,22 @@ fn library_root_online(file_path: &str, lib_folders: &[String]) -> bool {
 
 /// Index the video files directly discoverable under `dir` (recursively) that
 /// aren't already indexed with a confident match, accumulating into `report`.
+/// Returns the lowercased paths of the files that are there.
 async fn index_new_files_in_dir(
     storage: &Storage,
     dir: &Path,
     now: i64,
     report: &mut LibraryScanReport,
-) -> anyhow::Result<()> {
-    let mut video_files = Vec::new();
-    find_video_files(dir, &mut video_files, &mut report.errors);
+) -> anyhow::Result<std::collections::HashSet<String>> {
+    // Off the async threads: on a network drive this takes seconds.
+    let walk = dir.to_path_buf();
+    let (video_files, mut unreadable) = tokio::task::spawn_blocking(move || {
+        let (mut files, mut errors) = (Vec::new(), Vec::new());
+        find_video_files(&walk, &mut files, &mut errors);
+        (files, errors)
+    })
+    .await?;
+    report.errors.append(&mut unreadable);
 
     // Load the rows under this directory once, keyed case-insensitively like
     // `get_file_index`, instead of one query per file on every hourly scan.
@@ -869,7 +877,7 @@ async fn index_new_files_in_dir(
                     }
                     _ => false,
                 };
-            if (ex.ignored || ex.confidence > 0) && !overflows {
+            if (ex.is_hands_off() || ex.confidence > 0) && !overflows {
                 report.skipped += 1;
                 continue;
             }
@@ -905,8 +913,11 @@ async fn index_new_files_in_dir(
             )
             .await?;
         report.indexed += 1;
+        if matched.anime_id.is_some() && existing.is_none_or(|e| e.anime_id.is_none()) {
+            report.new_files.push(file_path_str);
+        }
     }
-    Ok(())
+    Ok(video_files.iter().map(|f| f.to_string_lossy().to_lowercase()).collect())
 }
 
 /// Scan a set of directories: index new/unmatched video files and prune index
@@ -935,15 +946,20 @@ async fn scan_dirs(
             continue;
         }
 
-        index_new_files_in_dir(storage, path, now, &mut report).await?;
+        let present = index_new_files_in_dir(storage, path, now, &mut report).await?;
 
-        // Prune rows under this (accessible) directory whose file is gone from disk.
+        // Prune rows under this (accessible) directory whose file is gone from
+        // disk. The walk not finding a file only makes it worth checking: it
+        // may sit in a folder that couldn't be read.
         let prefix = dir_prefix(dir);
         let indexed_paths = storage.file_paths_under(&prefix).await?;
-        let missing: Vec<String> = indexed_paths
-            .into_iter()
-            .filter(|p| confirmed_missing(p))
-            .collect();
+        let missing: Vec<String> = tokio::task::spawn_blocking(move || {
+            indexed_paths
+                .into_iter()
+                .filter(|p| !present.contains(&p.to_lowercase()) && confirmed_missing(p))
+                .collect()
+        })
+        .await?;
         // Re-check the folder right before deleting: the scan can take long
         // enough for a network share to drop out part way through.
         if !missing.is_empty() && readable_dir(path) {
@@ -1047,9 +1063,16 @@ fn find_video_files_inner(
         Ok(entries) => {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.is_dir() {
+                // The listing already says what each entry is; asking again is a
+                // round trip per file on a network drive. Links are the
+                // exception: only their target can say.
+                let (is_dir, is_file) = match entry.file_type() {
+                    Ok(t) if !t.is_symlink() => (t.is_dir(), t.is_file()),
+                    _ => (path.is_dir(), path.is_file()),
+                };
+                if is_dir {
                     find_video_files_inner(&path, files, errors, visited, depth + 1);
-                } else if path.is_file() && is_video_file(&path) {
+                } else if is_file && is_video_file(&path) {
                     files.push(path);
                 }
             }
@@ -1067,6 +1090,9 @@ pub struct LibraryScanReport {
     pub found: i64,
     pub indexed: i64,
     pub skipped: i64,
+    /// Files that got a show for the first time in this scan.
+    #[serde(skip)]
+    pub new_files: Vec<String>,
     /// Rows pruned because their file no longer exists on disk.
     pub removed: i64,
     pub errors: Vec<String>,

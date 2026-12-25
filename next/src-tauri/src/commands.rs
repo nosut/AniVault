@@ -4,7 +4,7 @@ use tokio::sync::watch;
 
 use crate::engine::anilist::auth;
 use crate::engine::anilist::client::AniListClient;
-use crate::engine::anilist::import::{import_library, ImportReport};
+use crate::engine::anilist::import::ImportReport;
 use crate::engine::anilist::oauth;
 use crate::engine::events::EngineEvent;
 use crate::engine::library_scanner;
@@ -124,8 +124,7 @@ pub async fn store_anilist_token_inner(token: &str, state: &EngineState) -> anyh
         )
     })?;
 
-    auth::store_token(&state.storage, token).await?;
-    Ok(())
+    finish_anilist_connect(state, token).await
 }
 
 pub async fn connect_anilist_oauth_inner(
@@ -138,9 +137,20 @@ pub async fn connect_anilist_oauth_inner(
 
     // Store credentials and token
     auth::store_client_credentials(&state.storage, &client_id, &client_secret).await?;
-    auth::store_token(&state.storage, &token).await?;
+    finish_anilist_connect(state, &token).await?;
 
     Ok(())
+}
+
+/// Save a login that AniList accepted. After being disconnected, the library
+/// and that account's list haven't been compared yet: changes made meanwhile
+/// were never sent, and it may be another account.
+pub async fn finish_anilist_connect(state: &EngineState, token: &str) -> anyhow::Result<()> {
+    if !auth::token_stored(&state.storage).await? {
+        state.storage.mark_all_not_compared().await?;
+        state.storage.delete_setting(FIRST_CHECK_DONE_KEY).await?;
+    }
+    auth::store_token(&state.storage, token).await
 }
 
 pub async fn disconnect_anilist_inner(state: &EngineState) -> anyhow::Result<()> {
@@ -151,12 +161,58 @@ pub async fn disconnect_anilist_inner(state: &EngineState) -> anyhow::Result<()>
     Ok(())
 }
 
+/// The Import Library button: brings in everything on the list, shows removed
+/// from AniVault included.
 pub async fn import_anilist_library_inner(state: &EngineState) -> anyhow::Result<ImportReport> {
+    let report = read_anilist_library(state, false).await?;
+    state.storage.delete_setting(crate::engine::anilist::import::REMOVED_SHOWS_KEY).await?;
+    state.storage.set_setting(FIRST_CHECK_DONE_KEY, "true", unix_now_inner()?).await?;
+    state.problems.resolve(crate::engine::problems::area::ANILIST_PULL);
+    Ok(report)
+}
+
+/// The automatic check: leaves out shows the user removed.
+pub async fn pull_anilist_library(state: &EngineState) -> anyhow::Result<ImportReport> {
+    read_anilist_library(state, true).await
+}
+
+/// Set once AniVault knows which shows are deliberately not in the library.
+const FIRST_CHECK_DONE_KEY: &str = "anilist.first_check_done";
+
+/// The merge of the automatic check. Removals weren't remembered before this
+/// existed, so the first check of a library already in use can't tell a show
+/// that was removed from one added on the website: it adds neither and counts
+/// them all as removed. Import Library brings them in.
+pub async fn pull_with(state: &EngineState, client: &AniListClient) -> anyhow::Result<ImportReport> {
+    let storage = &state.storage;
+    let first = storage.get_setting(FIRST_CHECK_DONE_KEY).await?.is_none() && !storage.all_library_ids().await?.is_empty();
+    use crate::engine::anilist::import::{Unlisted, REMOVED_SHOWS_KEY};
+    let unlisted = if first { Unlisted::LeaveOut } else { Unlisted::AddUnlessRemoved };
+    let report = crate::engine::anilist::import::import_library_except(client, storage, unlisted).await?;
+    let now = unix_now_inner()?;
+    if first {
+        let mut removed = removed_shows(state).await?;
+        removed.extend(&report.left_out);
+        storage.set_setting(REMOVED_SHOWS_KEY, &serde_json::to_string(&removed)?, now).await?;
+    }
+    storage.set_setting(FIRST_CHECK_DONE_KEY, "true", now).await?;
+    Ok(report)
+}
+
+async fn read_anilist_library(state: &EngineState, automatic: bool) -> anyhow::Result<ImportReport> {
     let token = auth::load_token(&state.storage)
         .await?
         .ok_or_else(|| anyhow::anyhow!("not connected"))?;
     let client = AniListClient::new(token);
-    let result = import_library(&client, &state.storage).await;
+    // Send what is waiting first, then keep pushes out while the list is read
+    // and merged. A failed push only leaves its shows out of the merge.
+    let _ = crate::engine::sync_worker::drain_and_report(state).await;
+    let _pass = state.sync_lock.lock().await;
+    let result = if automatic {
+        pull_with(state, &client).await
+    } else {
+        crate::engine::anilist::import::import_library(&client, &state.storage).await
+    };
     if let Err(err) = &result {
         if crate::engine::sync_worker::is_token_error(err) {
             auth::mark_token_invalid(&state.storage).await?;
@@ -1013,7 +1069,19 @@ pub async fn update_list_entry_inner(
     Ok(())
 }
 
+/// Shows the user removed, which the automatic AniList check leaves out.
+pub async fn removed_shows(state: &EngineState) -> anyhow::Result<std::collections::HashSet<i64>> {
+    crate::engine::anilist::import::removed_shows(&state.storage).await
+}
+
+pub async fn remember_removed(state: &EngineState, anime_id: i64) -> anyhow::Result<()> {
+    let mut ids = removed_shows(state).await?;
+    ids.insert(anime_id);
+    state.storage.set_setting(crate::engine::anilist::import::REMOVED_SHOWS_KEY, &serde_json::to_string(&ids)?, unix_now_inner()?).await
+}
+
 pub async fn delete_anime_inner(anime_id: i64, state: &EngineState) -> anyhow::Result<()> {
+    remember_removed(state, anime_id).await?;
     state.storage.delete_anime(anime_id).await
 }
 
@@ -1320,6 +1388,7 @@ pub async fn set_sonarr_monitored_inner(
     let client = sonarr_client_from_settings(state)
         .await?
         .ok_or_else(|| anyhow::anyhow!("Sonarr is not connected"))?;
+    state.sonarr_series.clear();
     client.set_series_monitored(sonarr_id, monitored).await?;
     state.storage.sonarr_series_set_monitored(sonarr_id, monitored).await?;
     if monitored && search {
@@ -1348,6 +1417,7 @@ pub async fn remove_from_sonarr_inner(
     let client = sonarr_client_from_settings(state)
         .await?
         .ok_or_else(|| anyhow::anyhow!("Sonarr is not connected"))?;
+    state.sonarr_series.clear();
     client.delete_series(sonarr_id, delete_files).await?;
     state.storage.sonarr_series_delete(sonarr_id).await
 }
@@ -2620,7 +2690,7 @@ pub async fn get_sonarr_coverage_inner(state: &EngineState) -> anyhow::Result<So
         .ok_or_else(|| anyhow::anyhow!("Sonarr is not connected"))?;
     // Unreachable Sonarr must never read as "everything is missing".
     let series = match client.fetch_series().await {
-        Ok(s) => s,
+        Ok(s) => std::sync::Arc::new(s),
         Err(e) => {
             return Ok(SonarrCoverageResponse {
                 reachable: false,
@@ -2629,22 +2699,39 @@ pub async fn get_sonarr_coverage_inner(state: &EngineState) -> anyhow::Result<So
             })
         }
     };
-    let candidates = state.storage.coverage_candidates().await?;
-    let mapped = state.storage.sonarr_mapped_pairs().await?;
-    let links = state.storage.coverage_links().await?;
+    state.sonarr_series.store(&client.url, series.clone());
     Ok(SonarrCoverageResponse {
         reachable: true,
         error: None,
-        rows: crate::engine::sonarr::coverage::classify(&candidates, &series, &mapped, &links),
+        rows: classify_coverage(state, &series).await?,
     })
+}
+
+async fn classify_coverage(
+    state: &EngineState,
+    series: &[crate::engine::sonarr::client::SonarrSeriesRaw],
+) -> anyhow::Result<Vec<crate::engine::sonarr::coverage::CoverageRow>> {
+    let candidates = state.storage.coverage_candidates().await?;
+    let mapped = state.storage.sonarr_mapped_pairs().await?;
+    let links = state.storage.coverage_links().await?;
+    Ok(crate::engine::sonarr::coverage::classify(&candidates, series, &mapped, &links))
 }
 
 pub async fn get_sonarr_coverage_for_inner(
     state: &EngineState,
     anime_id: i64,
 ) -> anyhow::Result<Option<crate::engine::sonarr::coverage::CoverageRow>> {
-    let resp = get_sonarr_coverage_inner(state).await?;
-    Ok(resp.rows.into_iter().find(|r| r.anime_id == anime_id))
+    // Asked on every detail page, and Sonarr sends its whole library each
+    // time, so going from show to show reuses the last list for a while.
+    let recent = match sonarr_client_from_settings(state).await? {
+        Some(client) => state.sonarr_series.recent(&client.url),
+        None => None,
+    };
+    let rows = match recent {
+        Some(series) => classify_coverage(state, &series).await?,
+        None => get_sonarr_coverage_inner(state).await?.rows,
+    };
+    Ok(rows.into_iter().find(|r| r.anime_id == anime_id))
 }
 
 pub async fn lookup_sonarr_candidates_inner(
@@ -2710,6 +2797,7 @@ pub async fn add_to_sonarr_inner(state: &EngineState, anime_id: i64, tvdb_id: i6
         .ok_or_else(|| anyhow::anyhow!("Sonarr could not find TVDB id {tvdb_id}"))?;
     let body = crate::engine::sonarr::coverage::add_series_body(tvdb_id, &title, list)?;
     let sonarr_id = client.add_series(&body).await?;
+    state.sonarr_series.clear();
     state.storage.coverage_link_set(anime_id, sonarr_id, unix_now_inner()?).await?;
     // Pull the new series into sonarr_series so availability and episode search
     // see it. A failure here doesn't undo the add.
@@ -2786,6 +2874,131 @@ pub async fn add_to_sonarr(
     state: tauri::State<'_, EngineState>,
 ) -> Result<i64, String> {
     add_to_sonarr_inner(&state, anime_id, tvdb_id).await.map_err(command_error)
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct DownloadEntry {
+    pub anime_id: i64,
+    pub title: String,
+    pub image_url: Option<String>,
+    pub episode: Option<i32>,
+    pub percent: i32,
+    pub state: String,
+    pub seconds_left: Option<i64>,
+}
+
+/// How long the place found for a download is kept.
+/// Briefly when Sonarr or AniList didn't answer, so the episode number that is
+/// missing without them gets filled in.
+pub fn keep_queue_place(sure: bool) -> std::time::Duration {
+    std::time::Duration::from_secs(if sure { 600 } else { 60 })
+}
+
+/// What Sonarr is downloading for shows in the library, numbered the way the
+/// library numbers them. Empty when Sonarr isn't connected.
+pub async fn get_download_queue_inner(state: &EngineState) -> anyhow::Result<Vec<DownloadEntry>> {
+    let Some(client) = sonarr_client_from_settings(state).await? else {
+        return Ok(Vec::new());
+    };
+    let mut starts = std::collections::HashMap::new();
+    let mut ask_anilist = true;
+    let mut result = Vec::new();
+    for item in client.fetch_queue().await? {
+        let (Some(series_id), Some(mut episode)) = (item.series_id, item.episode.clone()) else { continue };
+        let Some(episode_id) = item.episode_id.or(episode.id) else { continue };
+        episode.id = Some(episode_id);
+        episode.series_id = Some(series_id);
+        let known = {
+            let places = state.queue_places.lock().unwrap_or_else(|e| e.into_inner());
+            places.get(&(series_id, episode_id)).filter(|(until, _)| *until > std::time::Instant::now()).map(|(_, p)| *p)
+        };
+        let place = match known {
+            Some(place) => place,
+            None => {
+                let mapped = state.storage.sonarr_mapping_by_sonarr_id(series_id).await?.and_then(|m| m.anime_id);
+                let place = match mapped {
+                    Some(id) => place_sonarr_airing(state, &client, id, &episode, &mut starts, &mut ask_anilist).await?,
+                    None => None,
+                };
+                let mut places = state.queue_places.lock().unwrap_or_else(|e| e.into_inner());
+                // The page polls this, and placing a later season asks Sonarr
+                // and AniList.
+                let sure = ask_anilist && starts.get(&series_id).is_none_or(|(episodes, _)| !episodes.is_empty());
+                let now = std::time::Instant::now();
+                places.retain(|_, (until, _)| *until > now);
+                places.insert((series_id, episode_id), (now + keep_queue_place(sure), place));
+                place
+            }
+        };
+        let Some((anime_id, number)) = place else { continue };
+        let show = state.storage.anime_detail(anime_id).await?;
+        result.push(DownloadEntry {
+            anime_id,
+            title: crate::engine::sonarr::coverage::display_title(&show.titles_json),
+            image_url: show.image_url,
+            episode: number,
+            percent: item.percent(),
+            state: item.state().to_string(),
+            seconds_left: item.seconds_left(),
+        });
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn get_download_queue(state: tauri::State<'_, EngineState>) -> Result<Vec<DownloadEntry>, String> {
+    get_download_queue_inner(&state).await.map_err(command_error)
+}
+
+// ── What is playing ──────────────────────────────────────────────────────────
+
+/// Track the file being played as the show the user picked.
+#[tauri::command]
+pub async fn track_as(
+    file: String,
+    anime_id: i64,
+    episode: i32,
+    instead_of: Option<i64>,
+    watched: bool,
+    state: tauri::State<'_, EngineState>,
+) -> Result<crate::engine::now_tracking::TrackAsReport, String> {
+    use crate::engine::now_tracking::{track_as, TrackAs};
+    track_as(&state, TrackAs { file: &file, anime_id, episode, instead_of, watched })
+        .await
+        .map_err(command_error)
+}
+
+/// The show being played, when it isn't on the list and AniVault should ask.
+#[tauri::command]
+pub async fn find_unlisted_show(
+    file: String,
+    window_title: Option<String>,
+    state: tauri::State<'_, EngineState>,
+) -> Result<Option<crate::engine::now_tracking::UnlistedShow>, String> {
+    let client = auth::load_token(&state.storage).await.map_err(command_error)?.map(AniListClient::new);
+    crate::engine::now_tracking::find_unlisted(&state, client.as_ref(), &file, window_title.as_deref())
+        .await
+        .map_err(command_error)
+}
+
+#[tauri::command]
+pub async fn dismiss_unlisted_show(anime_id: i64, state: tauri::State<'_, EngineState>) -> Result<(), String> {
+    crate::engine::now_tracking::dismiss(&state, anime_id).await.map_err(command_error)
+}
+
+/// The question itself is in the window, which may be hidden in the tray.
+#[tauri::command]
+pub async fn notify_unlisted_show(title: String, state: tauri::State<'_, EngineState>) -> Result<(), String> {
+    if let Some(handle) = &state.app_handle {
+        handle
+            .notification()
+            .builder()
+            .title(format!("Add {title} to your library?"))
+            .body("It isn't in your library, so AniVault isn't tracking it. Open AniVault to answer.")
+            .show()
+            .map_err(|e| format!("Windows couldn't show the notification: {e}"))?;
+    }
+    Ok(())
 }
 
 // ── Update check ─────────────────────────────────────────────────────────────
@@ -3390,6 +3603,48 @@ pub async fn delete_known_files(
     Ok(count)
 }
 
+/// A file's mapping as it was before it was unmapped.
+#[derive(serde::Deserialize)]
+pub struct UnmappedFile {
+    pub file_path: String,
+    pub anime_id: i64,
+    pub episode: i32,
+    pub confidence: i32,
+    pub mapping_source: MappingSource,
+}
+
+/// Undo an unmap: put back each file's mapping, unless it has another by now.
+pub async fn restore_unmapped_files_inner(files: Vec<UnmappedFile>, state: &EngineState) -> anyhow::Result<usize> {
+    let now = unix_now_inner()?;
+    let mut restored = 0;
+    for f in files {
+        let mapped = state.storage.get_file_index(&f.file_path).await?.is_some_and(|r| r.anime_id.is_some());
+        if mapped {
+            continue;
+        }
+        state
+            .storage
+            .upsert_file_index(&f.file_path, Some(f.anime_id), f.episode, f.confidence, f.mapping_source, now)
+            .await?;
+        restored += 1;
+    }
+    Ok(restored)
+}
+
+#[tauri::command]
+pub async fn restore_unmapped_files(
+    files: Vec<UnmappedFile>,
+    state: tauri::State<'_, EngineState>,
+) -> Result<usize, String> {
+    restore_unmapped_files_inner(files, &state).await.map_err(command_error)
+}
+
+/// The backups that can be restored, newest first.
+#[tauri::command]
+pub async fn list_backups(state: tauri::State<'_, EngineState>) -> Result<Vec<backup::BackupFile>, String> {
+    Ok(backup::list_backups(&state.storage.database_path()))
+}
+
 /// Unmap files from their anime (returns them to the Unmapped pool). Used by the
 /// detail page to remove wrongly-mapped episode files.
 #[tauri::command]
@@ -3541,19 +3796,27 @@ pub async fn map_folder_to_anime(
 pub async fn import_anilist_anime_inner(
     state: &EngineState,
     anime_id: i64,
-    status: &str,
-) -> anyhow::Result<()> {
+    status: Option<&str>,
+) -> anyhow::Result<bool> {
     import_anime_from_anilist(state, anime_id).await?;
-    // Add to the library with `status` — but only if it isn't already tracked,
-    // so an existing status / progress is never downgraded.
-    if state.storage.get_list_entry(anime_id).await?.is_none() {
-        let now = unix_now_inner()?;
-        state
-            .storage
-            .upsert_list_entry_progress(anime_id, status, 0, now)
-            .await?;
+    add_to_list(state, anime_id, status).await
+}
+
+/// Put a show that is already stored on the list, and on AniList too when a
+/// status was asked for; without one it is just "watching" here. Returns
+/// whether it was added: a show already listed keeps its status and progress.
+pub async fn add_to_list(state: &EngineState, anime_id: i64, status: Option<&str>) -> anyhow::Result<bool> {
+    if state.storage.get_list_entry(anime_id).await?.is_some() {
+        return Ok(false);
     }
-    Ok(())
+    state
+        .storage
+        .upsert_list_entry_progress(anime_id, status.unwrap_or("watching"), 0, unix_now_inner()?)
+        .await?;
+    if status.is_some() {
+        crate::engine::sync_worker::enqueue_anilist_sync(state, anime_id).await;
+    }
+    Ok(true)
 }
 
 /// Import an anime from AniList by id (used when the file manager's "search
@@ -3564,8 +3827,8 @@ pub async fn import_anilist_anime(
     anime_id: i64,
     status: Option<String>,
     state: tauri::State<'_, EngineState>,
-) -> Result<(), String> {
-    import_anilist_anime_inner(&state, anime_id, status.as_deref().unwrap_or("watching"))
+) -> Result<bool, String> {
+    import_anilist_anime_inner(&state, anime_id, status.as_deref())
         .await
         .map_err(command_error)
 }

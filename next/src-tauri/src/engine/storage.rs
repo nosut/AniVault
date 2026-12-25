@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{Row, SqlitePool};
 use std::str::FromStr;
 use std::time::SystemTime;
@@ -63,6 +63,26 @@ pub struct FileIndexRow {
     pub ignored: bool,
 }
 
+/// LIKE pattern for paths ending in `filename`, with its metacharacters
+/// escaped so titles with % or _ match literally.
+fn ends_with_pattern(filename: &str) -> String {
+    let escaped = filename.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+    format!("%{escaped}")
+}
+
+/// A file that is no longer ignored is free to be matched again, whoever had
+/// mapped it before.
+const UN_IGNORE_SQL: &str = "UPDATE file_index SET ignored = 0, \
+     mapping_source = CASE WHEN anime_id IS NULL THEN 'automatic' ELSE mapping_source END \
+     WHERE file_path = ?1";
+
+impl FileIndexRow {
+    /// Left alone by automatic matching: ignored, or unmapped by the user.
+    pub fn is_hands_off(&self) -> bool {
+        self.ignored || (self.anime_id.is_none() && self.mapping_source == MappingSource::Manual)
+    }
+}
+
 /// A file-index row enriched with the mapped anime's display title, for
 /// surfacing the real mapping (not just a filename-derived group) to the
 /// frontend.
@@ -121,6 +141,7 @@ impl MappingSource {
     }
 }
 
+#[derive(Debug, Clone)]
 pub struct ListEntryFullRow {
     pub anime_id: i64,
     pub status: String,
@@ -132,6 +153,11 @@ pub struct ListEntryFullRow {
     pub local_updated: i64,
     pub remote_updated: Option<i64>,
 }
+
+/// `list_entry.remote_updated` of an entry that hasn't been compared with
+/// AniList yet, which may already have the show with other progress. The SQL
+/// that creates entries writes it as a literal.
+pub const NOT_COMPARED: i64 = -1;
 
 /// `sync_queue.retry_count` at or above this marks a row as blocked: AniList
 /// rejected the request itself, so it is not retried until the user asks.
@@ -334,7 +360,13 @@ pub struct Storage {
 
 impl Storage {
     pub async fn connect(database_url: &str) -> anyhow::Result<Self> {
-        let opts = SqliteConnectOptions::from_str(database_url)?.create_if_missing(true);
+        // With WAL, NORMAL flushes to disk at checkpoints instead of on every
+        // write: about 75 times faster, and a power cut can cost the last few
+        // changes but never damage the database.
+        let opts = SqliteConnectOptions::from_str(database_url)?
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal);
         let db_opts = opts.clone();
         // Each `sqlite::memory:` connection is a separate empty database, so an
         // in-memory pool must stay at 1 connection or queries can land on a
@@ -356,9 +388,6 @@ impl Storage {
     }
 
     pub async fn migrate(&self) -> anyhow::Result<()> {
-        sqlx::query("PRAGMA journal_mode = WAL")
-            .execute(&self.pool)
-            .await?;
         sqlx::query("PRAGMA wal_autocheckpoint = 1000")
             .execute(&self.pool)
             .await?;
@@ -371,6 +400,11 @@ impl Storage {
             .fetch_one(&self.pool)
             .await?;
         Ok(row.get::<String, _>(0))
+    }
+
+    /// SQLite's `synchronous` level on a pooled connection (1 is NORMAL).
+    pub async fn synchronous(&self) -> anyhow::Result<i64> {
+        Ok(sqlx::query_scalar("PRAGMA synchronous").fetch_one(&self.pool).await?)
     }
 
     /// Whether a SQLite index with this exact name exists.
@@ -587,8 +621,8 @@ impl Storage {
         updated: i64,
     ) -> anyhow::Result<()> {
         sqlx::query(
-            "INSERT INTO list_entry (anime_id, status, watched_episodes, local_updated)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO list_entry (anime_id, status, watched_episodes, local_updated, remote_updated)
+             VALUES (?1, ?2, ?3, ?4, -1)
              ON CONFLICT(anime_id) DO UPDATE SET
                status = excluded.status,
                watched_episodes = MAX(excluded.watched_episodes, list_entry.watched_episodes),
@@ -613,8 +647,8 @@ impl Storage {
         updated: i64,
     ) -> anyhow::Result<()> {
         sqlx::query(
-            "INSERT INTO list_entry (anime_id, status, watched_episodes, local_updated)
-             VALUES (?1, 'watching', ?2, ?3)
+            "INSERT INTO list_entry (anime_id, status, watched_episodes, local_updated, remote_updated)
+             VALUES (?1, 'watching', ?2, ?3, -1)
              ON CONFLICT(anime_id) DO UPDATE SET
                watched_episodes = MAX(excluded.watched_episodes, list_entry.watched_episodes),
                local_updated = excluded.local_updated",
@@ -998,6 +1032,21 @@ impl Storage {
         }))
     }
 
+    /// Whether a file of this name was ignored or taken off a show by hand.
+    pub async fn is_hands_off_filename(&self, filename: &str) -> anyhow::Result<bool> {
+        let paths: Vec<String> = sqlx::query_scalar(
+            "SELECT file_path FROM file_index WHERE file_path LIKE ?1 ESCAPE '\\' \
+             AND (ignored = 1 OR (anime_id IS NULL AND mapping_source = 'manual'))",
+        )
+        .bind(ends_with_pattern(filename))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(paths.iter().any(|p| {
+            let head = &p[..p.len().saturating_sub(filename.len())];
+            head.is_empty() || head.ends_with(['\\', '/'])
+        }))
+    }
+
     /// Look up a mapped file by its filename (basename) rather than full path.
     /// Players like mpv only surface the filename in their window title, so the
     /// absolute-path index lookup misses; this matches on the trailing filename.
@@ -1009,12 +1058,7 @@ impl Storage {
         &self,
         filename: &str,
     ) -> anyhow::Result<Option<FileIndexRow>> {
-        // Escape LIKE metacharacters so titles with % or _ match literally.
-        let escaped = filename
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let pattern = format!("%{escaped}");
+        let pattern = ends_with_pattern(filename);
         let rows = sqlx::query(
             "SELECT file_path, anime_id, episode, confidence, mapping_source, indexed_at, ignored \
              FROM file_index \
@@ -1297,7 +1341,7 @@ impl Storage {
             .execute(&self.pool)
             .await?;
         } else {
-            sqlx::query("UPDATE file_index SET ignored = 0 WHERE file_path = ?1")
+            sqlx::query(UN_IGNORE_SQL)
                 .bind(file_path)
                 .execute(&self.pool)
                 .await?;
@@ -1306,7 +1350,8 @@ impl Storage {
     }
 
     /// Batch unmap: clear the anime link (and stale confidence) so files return
-    /// to the "Unmapped" pool, keeping the rows so they can be re-mapped.
+    /// to the "Unmapped" pool, keeping the rows so they can be re-mapped. Marked
+    /// as a choice made by hand, so scans don't put the same match straight back.
     pub async fn unmap_file_indexes(&self, file_paths: &[String]) -> anyhow::Result<()> {
         if file_paths.is_empty() {
             return Ok(());
@@ -1314,7 +1359,7 @@ impl Storage {
         let mut tx = self.pool.begin().await?;
         for path in file_paths {
             sqlx::query(
-                "UPDATE file_index SET anime_id = NULL, confidence = 0 WHERE file_path = ?1",
+                "UPDATE file_index SET anime_id = NULL, confidence = 0, mapping_source = 'manual' WHERE file_path = ?1",
             )
             .bind(path)
             .execute(&mut *tx)
@@ -1384,7 +1429,8 @@ impl Storage {
             .collect())
     }
 
-    /// Non-ignored rows under `dir` that have no anime match at all. `dir` must
+    /// Non-ignored rows under `dir` that have no anime match at all, except
+    /// those the user unmapped. `dir` must
     /// include a trailing path separator. Used to re-match siblings after a
     /// manual mapping.
     pub async fn unmatched_files_under(&self, dir: &str) -> anyhow::Result<Vec<String>> {
@@ -1396,7 +1442,7 @@ impl Storage {
         let rows = sqlx::query(
             "SELECT file_path FROM file_index
              WHERE file_path LIKE ?1 ESCAPE '\\'
-               AND anime_id IS NULL AND ignored = 0
+               AND anime_id IS NULL AND ignored = 0 AND mapping_source <> 'manual'
              ORDER BY file_path",
         )
         .bind(pattern)
@@ -1443,7 +1489,7 @@ impl Storage {
                 .execute(&mut *tx)
                 .await?;
             } else {
-                sqlx::query("UPDATE file_index SET ignored = 0 WHERE file_path = ?1")
+                sqlx::query(UN_IGNORE_SQL)
                     .bind(path)
                     .execute(&mut *tx)
                     .await?;
@@ -1619,6 +1665,47 @@ impl Storage {
         .execute(&mut *conn)
         .await?;
         Ok(())
+    }
+
+    /// Compare every entry with AniList again: the account just changed, or
+    /// changes were made without one.
+    pub async fn mark_all_not_compared(&self) -> anyhow::Result<()> {
+        sqlx::query("UPDATE list_entry SET remote_updated = ?1").bind(NOT_COMPARED).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    pub async fn mark_compared(&self, anime_id: i64) -> anyhow::Result<()> {
+        sqlx::query("UPDATE list_entry SET remote_updated = 0 WHERE anime_id = ?1 AND remote_updated = ?2")
+            .bind(anime_id)
+            .bind(NOT_COMPARED)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Take a show off the list, with any change of it waiting to sync. The
+    /// show itself, its files and its history stay.
+    pub async fn delete_list_entry(&self, anime_id: i64) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        for sql in ["DELETE FROM sync_queue WHERE anime_id = ?1", "DELETE FROM list_entry WHERE anime_id = ?1"] {
+            sqlx::query(sql).bind(anime_id).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn delete_watch_history(&self, id: i64) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM watch_history WHERE id = ?1").bind(id).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Whether a change to this show is still waiting to reach `service`.
+    pub async fn has_sync_rows(&self, anime_id: i64, service: &str) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sync_queue WHERE anime_id = ?1 AND service = ?2)")
+            .bind(anime_id)
+            .bind(service)
+            .fetch_one(&self.pool)
+            .await?)
     }
 
     /// Import a JSON export in one transaction; see `backup::import_database`.
@@ -2235,8 +2322,8 @@ impl Storage {
             .as_secs() as i64;
 
         sqlx::query(
-            "INSERT INTO list_entry (anime_id, status, watched_episodes, score, local_updated) \
-             VALUES (?1, COALESCE(?2, 'watching'), COALESCE(?3, 0), ?4, ?5) \
+            "INSERT INTO list_entry (anime_id, status, watched_episodes, score, local_updated, remote_updated) \
+             VALUES (?1, COALESCE(?2, 'watching'), COALESCE(?3, 0), ?4, ?5, -1) \
              ON CONFLICT(anime_id) DO UPDATE SET \
                status = COALESCE(?2, status), \
                watched_episodes = COALESCE(?3, watched_episodes), \
@@ -2281,7 +2368,7 @@ impl Storage {
     /// cleared) so they resurface as Unmapped rather than pointing at a ghost id.
     pub async fn delete_anime(&self, anime_id: i64) -> anyhow::Result<()> {
         let mut tx = self.pool.begin().await?;
-        sqlx::query("UPDATE file_index SET anime_id = NULL, confidence = 0 WHERE anime_id = ?1")
+        sqlx::query("UPDATE file_index SET anime_id = NULL, confidence = 0, mapping_source = 'automatic' WHERE anime_id = ?1")
             .bind(anime_id)
             .execute(&mut *tx)
             .await?;
