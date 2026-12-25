@@ -476,3 +476,32 @@ fn a_shortened_title_or_an_added_year_is_still_a_confident_match() {
     let fruits = r#"{"romaji":"Fruits Basket"}"#;
     assert_eq!(score_titles_json("Fruits Basket (2019)", fruits), 80);
 }
+
+#[tokio::test]
+async fn a_bare_filename_does_not_match_a_file_that_merely_ends_with_it() {
+    let state = test_state().await;
+    state.storage.insert_minimal_anime(1, "Show").await.unwrap();
+    state
+        .storage
+        .upsert_file_index("Y:\\Anime\\Show\\Show - 01.mkv", Some(1), 1, 100, MappingSource::Manual, 1)
+        .await
+        .unwrap();
+    assert!(state.storage.get_file_index_by_filename("01.mkv").await.unwrap().is_none());
+    assert!(state.storage.get_file_index_by_filename("show - 01.MKV").await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn confirming_a_movie_without_an_episode_number_records_it() {
+    let state = test_state().await;
+    state.storage.upsert_anime(1, r#"{"romaji":"Kimi no Na wa."}"#, 1, None, 1).await.unwrap();
+    confirm_identification(&state, "Kimi no Na wa.mkv - mpv", 1, 0).await.unwrap();
+    assert_eq!(state.storage.get_list_entry(1).await.unwrap().unwrap().watched_episodes, 1);
+}
+
+#[tokio::test]
+async fn confirming_a_series_without_an_episode_number_says_why_it_cannot() {
+    let state = test_state().await;
+    state.storage.upsert_anime(1, r#"{"romaji":"Show"}"#, 12, None, 1).await.unwrap();
+    let err = confirm_identification(&state, "Show.mkv - mpv", 1, 0).await.unwrap_err();
+    assert!(err.to_string().contains("episode number"), "{err}");
+}

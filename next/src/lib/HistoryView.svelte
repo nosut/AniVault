@@ -12,14 +12,33 @@
   let error: ExplainedError | null = null;
   const pageSize = 50;
 
+  // Reload what is already on show, newest first, so watches recorded since
+  // the last visit appear without losing the place in a long list.
+  async function refresh() {
+    loading = true;
+    error = null;
+    try {
+      const count = Math.max(offset, pageSize);
+      entries = await getWatchHistory(query || undefined, count, 0);
+      hasMore = entries.length === count;
+      offset = entries.length;
+    } catch (e) {
+      error = explainError("Your watch history couldn't be loaded.", e);
+    } finally {
+      loading = false;
+    }
+  }
+
   async function load(reset = false) {
     if (reset) { offset = 0; entries = []; hasMore = true; }
     loading = true;
     error = null;
     try {
       const newEntries = await getWatchHistory(query || undefined, pageSize, offset);
-      if (reset) entries = newEntries;
-      else entries = [...entries, ...newEntries];
+      // Watches recorded since push older rows down, so a page can overlap
+      // the one before it.
+      const seen = new Set(entries.map((e) => e.id));
+      entries = [...entries, ...newEntries.filter((e) => !seen.has(e.id))];
       hasMore = newEntries.length === pageSize;
       offset += newEntries.length;
     } catch (e) {
@@ -38,10 +57,9 @@
     load(true);
   }
 
-  // Only fetch on the very first mount — after that, entries/offset/query
-  // are restored from App.svelte's lifted state, so a remount from
-  // navigating back must not blow that away with a fresh page-1 fetch.
-  onMount(() => { if (entries.length === 0) load(true); });
+  // entries/offset/query are restored from App.svelte's lifted state, so the
+  // old rows stay on screen while they are refreshed.
+  onMount(refresh);
 </script>
 
 <div class="history-view">

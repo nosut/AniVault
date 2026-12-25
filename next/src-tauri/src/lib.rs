@@ -188,18 +188,21 @@ pub fn run() {
                             update_tray_pause_label(app, !current);
                         }
                         "quit" => {
-                            let confirmed = app
-                                .dialog()
+                            // Not `blocking_show`: this runs on the main thread, which
+                            // the dialog itself needs.
+                            let handle = app.clone();
+                            app.dialog()
                                 .message("Quit AniVault? Tracking will stop.")
                                 .title("Quit AniVault")
                                 .buttons(MessageDialogButtons::OkCancelCustom(
                                     "Quit".into(),
                                     "Cancel".into(),
                                 ))
-                                .blocking_show();
-                            if confirmed {
-                                app.exit(0);
-                            }
+                                .show(move |confirmed| {
+                                    if confirmed {
+                                        handle.exit(0);
+                                    }
+                                });
                         }
                         _ => {}
                     }

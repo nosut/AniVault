@@ -1024,6 +1024,15 @@ impl Storage {
         .bind(pattern)
         .fetch_all(&self.pool)
         .await?;
+        // The pattern also hits longer names: "01.mkv" ends "Show - 01.mkv".
+        let rows: Vec<_> = rows
+            .into_iter()
+            .filter(|r| {
+                let path: String = r.get("file_path");
+                let head = &path[..path.len().saturating_sub(filename.len())];
+                head.is_empty() || head.ends_with(['\\', '/'])
+            })
+            .collect();
 
         let distinct_anime: std::collections::HashSet<Option<i64>> = rows
             .iter()

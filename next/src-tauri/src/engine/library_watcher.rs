@@ -141,6 +141,15 @@ pub fn dirs_to_rescan(kind: &notify::EventKind, paths: &[PathBuf]) -> Vec<PathBu
             }
         }
     }
+    // A folder moved in from the same drive raises one event for the folder and
+    // none for the files in it.
+    if matches!(kind, EventKind::Create(_)) {
+        for p in paths {
+            if !library_scanner::is_video_file(p) && !dirs.contains(p) && p.is_dir() {
+                dirs.push(p.clone());
+            }
+        }
+    }
     dirs
 }
 
@@ -223,6 +232,10 @@ pub fn spawn_library_watcher(state: &EngineState) -> tauri::async_runtime::JoinH
             }
 
             let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
+            // One steady timer: a sleep started afresh after each event would
+            // never fire while a download keeps the events coming.
+            let mut check = tokio::time::interval(Duration::from_secs(1));
+            check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
                     ev = rx.recv() => {
@@ -236,7 +249,7 @@ pub fn spawn_library_watcher(state: &EngineState) -> tauri::async_runtime::JoinH
                         }
                     }
                     _ = state.library_folders_changed.notified() => break, // rebuild with new folders
-                    _ = tokio::time::sleep(Duration::from_secs(1)), if !pending.is_empty() => {
+                    _ = check.tick(), if !pending.is_empty() => {
                         let ready = take_quiet_dirs(&mut pending, Instant::now(), DEBOUNCE_QUIET);
                         if ready.is_empty() {
                             continue;

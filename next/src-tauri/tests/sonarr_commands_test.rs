@@ -74,3 +74,32 @@ async fn remap_sonarr_updates_mapping() {
     // The Sonarr title is what the unmapped list sorts and displays by.
     assert_eq!(updated.title_match, "Test");
 }
+
+#[tokio::test]
+async fn a_connection_whose_first_import_fails_is_not_saved() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            let (status, body) = if request.contains("/system/status") {
+                ("200 OK", r#"{"version":"4.0.0"}"#)
+            } else {
+                ("500 Internal Server Error", "{}")
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    let state = anivault_core::engine::runtime::fresh_test_state().await;
+    let err = anivault_core::commands::connect_sonarr_inner(&url, "key", &state).await.unwrap_err();
+    assert!(err.to_string().contains("500"), "{err}");
+    assert!(!anivault_core::commands::get_sonarr_status_inner(&state).await.unwrap().connected);
+}

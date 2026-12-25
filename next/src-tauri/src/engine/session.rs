@@ -194,6 +194,92 @@ pub fn guess_episode(file_path: Option<&str>, window_title: Option<&str>) -> Opt
     None
 }
 
+/// Below this a match is only offered as a candidate for the user to confirm.
+const AUTO_CONFIRM_THRESHOLD: u8 = 80;
+
+/// The library episode a scan result confidently shows.
+struct Confident {
+    anime_id: i64,
+    confidence: u8,
+    /// 0 when nothing says which episode it is.
+    episode: i32,
+}
+
+/// Recognize what a player is showing. The match is confident for a file
+/// already mapped (known_file), or a fresh candidate at/above the threshold.
+async fn identify(
+    state: &EngineState,
+    result: &ScanResult,
+) -> anyhow::Result<(crate::engine::matcher::RecognitionResult, Option<Confident>)> {
+    let fp = result.file_path.as_deref().unwrap_or("");
+    let recognition = recognize_file(fp, result.window_title.as_deref(), &state.storage).await?;
+    let Some((anime_id, confidence)) = recognition
+        .candidates
+        .first()
+        .filter(|c| recognition.known_file || c.confidence >= AUTO_CONFIRM_THRESHOLD)
+        .map(|c| (c.anime_id, c.confidence))
+    else {
+        return Ok((recognition, None));
+    };
+    // Episode number: the file index's for a known file, else the parsed
+    // value, else parse the filename/title.
+    let named = recognition
+        .known_episode
+        .or_else(|| recognition.parsed.as_ref().map(|p| p.episode_number))
+        .filter(|e| *e > 0)
+        .or_else(|| {
+            let name = std::path::Path::new(fp)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .or(result.window_title.as_deref())
+                .unwrap_or(fp);
+            crate::engine::parser::parse_filename(name, None)
+                .map(|p| p.episode_number)
+                .filter(|e| *e > 0)
+        });
+    let episode = match named {
+        Some(e) => e,
+        None => only_episode(state, anime_id).await?.unwrap_or(0),
+    };
+    Ok((recognition, Some(Confident { anime_id, confidence, episode })))
+}
+
+/// Episode 1 for a movie or other single-episode entry, whose files carry no
+/// episode number. `None` for anything longer.
+pub async fn only_episode(state: &EngineState, anime_id: i64) -> anyhow::Result<Option<i32>> {
+    let count = state.storage.fetch_anime(anime_id).await?.and_then(|a| a.episode_count);
+    Ok((count == Some(1)).then_some(1))
+}
+
+/// Index of the player to follow when several are running, so one left open
+/// and idle doesn't hide the one in use: the episode already being followed,
+/// else a library episode, else anything that names an episode.
+pub async fn pick_player(
+    state: &EngineState,
+    players: &[ScanResult],
+    session: Option<&ActivePlayback>,
+) -> usize {
+    if players.len() < 2 {
+        return 0;
+    }
+    let mut in_library = None;
+    let mut names_episode = None;
+    for (i, player) in players.iter().enumerate() {
+        let Ok((recognition, confident)) = identify(state, player).await else {
+            continue;
+        };
+        if let Some(c) = confident.filter(|c| c.episode > 0) {
+            if session.is_some_and(|s| s.key.anime_id == c.anime_id && s.key.episode == c.episode) {
+                return i;
+            }
+            in_library.get_or_insert(i);
+        } else if recognition.parsed.is_some_and(|p| p.episode_number > 0) {
+            names_episode.get_or_insert(i);
+        }
+    }
+    in_library.or(names_episode).unwrap_or(0)
+}
+
 /// Identify what a player is showing and, when `should_record` agrees, record
 /// it as watched. The tracker holds recording back until the episode has been
 /// on screen for a while (see [`watched_long_enough`]).
@@ -203,38 +289,11 @@ pub async fn process_scan_result(
     should_record: impl FnOnce(&SessionKey) -> bool,
 ) -> anyhow::Result<Option<SessionKey>> {
     let fp = result.file_path.as_deref().unwrap_or("");
-    let recognition = recognize_file(fp, result.window_title.as_deref(), &state.storage).await?;
+    let (recognition, confident) = identify(state, &result).await?;
 
     let mut session_key: Option<SessionKey> = None;
 
-    // Auto-confirm without user interaction when the match is confident: a file
-    // already mapped (known_file), or a fresh candidate at/above the threshold.
-    const AUTO_CONFIRM_THRESHOLD: u8 = 80;
-    let confident = recognition
-        .candidates
-        .first()
-        .filter(|c| recognition.known_file || c.confidence >= AUTO_CONFIRM_THRESHOLD)
-        .map(|c| (c.anime_id, c.confidence));
-
-    if let Some((anime_id, confidence)) = confident {
-        // Episode number: the file index's for a known file, else the parsed
-        // value, else parse the filename/title.
-        let episode = recognition
-            .known_episode
-            .or_else(|| recognition.parsed.as_ref().map(|p| p.episode_number))
-            .filter(|e| *e > 0)
-            .or_else(|| {
-                let name = std::path::Path::new(fp)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .or(result.window_title.as_deref())
-                    .unwrap_or(fp);
-                crate::engine::parser::parse_filename(name, None)
-                    .map(|p| p.episode_number)
-                    .filter(|e| *e > 0)
-            })
-            .unwrap_or(0);
-
+    if let Some(Confident { anime_id, confidence, episode }) = confident {
         if episode > 0 {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

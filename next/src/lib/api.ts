@@ -475,8 +475,9 @@ export function unmapKnownFiles(filePaths: string[], invokeFn: InvokeFn = tauriI
   return invokeFn<number>('unmap_known_files', { filePaths });
 }
 
-export function importAnilistAnime(animeId: number, invokeFn: InvokeFn = tauriInvoke): Promise<void> {
-  return invokeFn<void>('import_anilist_anime', { animeId });
+/** Add a show to the library with `status`, unless it is already there. */
+export function importAnilistAnime(animeId: number, status: 'watching' | 'plan_to_watch' = 'watching', invokeFn: InvokeFn = tauriInvoke): Promise<void> {
+  return invokeFn<void>('import_anilist_anime', { animeId, status });
 }
 
 export interface DeepMatchReport {

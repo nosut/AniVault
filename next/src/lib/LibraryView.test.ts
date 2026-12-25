@@ -331,3 +331,21 @@ describe('LibraryView selection', () => {
     expect(checkedTitles().sort()).toEqual(['Fall One', 'Fall Two']);
   });
 });
+
+describe('LibraryView grid', () => {
+  it('offers the batch actions for shows checked in the grid', async () => {
+    document.body.innerHTML = '<div id="app"></div>';
+    resetPrefs();
+    setPref('anivault-library-viewmode', 'grid');
+    vi.mocked(searchLibrary).mockResolvedValue([entry(1, 'Fall One', 'FINISHED')] as never);
+    const component = createClassComponent({ component: LibraryView, target: document.getElementById('app')! });
+    await settle();
+    const box = document.querySelector<HTMLInputElement>('.poster-check input')!;
+    box.click();
+    await settle();
+    expect(document.querySelector('.batch-count')?.textContent?.trim()).toBe('1 selected');
+    box.click();
+    await settle();
+    component.$destroy();
+  });
+});

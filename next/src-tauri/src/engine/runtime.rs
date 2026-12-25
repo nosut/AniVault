@@ -20,6 +20,7 @@ pub async fn fresh_test_state() -> EngineState {
         library_folders_changed: Arc::new(tokio::sync::Notify::new()),
         problems: Default::default(),
         sync_lock: Default::default(),
+        synopsis_tried: Default::default(),
     }
 }
 
@@ -39,6 +40,9 @@ pub struct EngineState {
     /// Held for a whole AniList sync pass, so the background worker and
     /// "Sync now" can't push the same shows at once and out of order.
     pub sync_lock: Arc<tokio::sync::Mutex<()>>,
+    /// When each show's missing synopsis was last looked up on AniList, so a
+    /// show that has none isn't looked up on every visit.
+    pub synopsis_tried: Arc<std::sync::Mutex<std::collections::HashMap<i64, std::time::Instant>>>,
 }
 
 impl EngineState {
@@ -131,6 +135,7 @@ pub async fn initialize_engine_at(
         library_folders_changed: Arc::new(tokio::sync::Notify::new()),
         problems: Default::default(),
         sync_lock: Default::default(),
+        synopsis_tried: Default::default(),
     })
 }
 

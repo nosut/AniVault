@@ -166,3 +166,44 @@ async fn setting_the_folders_again_clears_a_damaged_list_problem() {
     anivault_core::commands::set_library_folders_inner(&state, vec![]).await.unwrap();
     assert!(state.problems.current().is_empty());
 }
+
+#[test]
+fn a_folder_moved_into_the_library_is_scanned() {
+    use notify::event::{CreateKind, EventKind};
+    let dir = std::env::temp_dir().join(format!("av_moved_in_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let kind = EventKind::Create(CreateKind::Any);
+    let dirs = anivault_core::engine::library_watcher::dirs_to_rescan(&kind, &[dir.clone(), dir.join("notes.txt")]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(dirs, vec![dir]);
+}
+
+/// A long download elsewhere in the library must not hold up a finished file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_folder_does_not_hold_up_the_others() {
+    use anivault_core::engine::library_scanner::set_library_folders;
+    let root = std::env::temp_dir().join(format!("av_busy_{}", std::process::id()));
+    let (show, busy) = (root.join("Show"), root.join("Busy"));
+    std::fs::create_dir_all(&show).unwrap();
+    std::fs::create_dir_all(&busy).unwrap();
+    let state = anivault_core::engine::runtime::fresh_test_state().await;
+    set_library_folders(&state.storage, vec![root.to_string_lossy().to_string()]).await.unwrap();
+    let watcher = anivault_core::engine::library_watcher::spawn_library_watcher(&state);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    let file = show.join("Show - 01.mkv");
+    std::fs::write(&file, b"x").unwrap();
+    let mut indexed = false;
+    // Five seconds of quiet are needed; allow a few more.
+    for i in 0..45 {
+        std::fs::write(busy.join("Download - 01.mkv"), vec![0u8; i + 1]).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        indexed = state.storage.get_file_index(&file.to_string_lossy()).await.unwrap().is_some();
+        if indexed {
+            break;
+        }
+    }
+    watcher.abort();
+    std::fs::remove_dir_all(&root).ok();
+    assert!(indexed);
+}

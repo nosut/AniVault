@@ -30,6 +30,7 @@ vi.mock('./api', () => ({
     cal(2, 'One Piece', 1142, NOW - 11 * H, false),    // aired today, missing
     cal(4, 'Kaiju No. 8', 4, NOW + 2 * H, false),      // airs later today
     cal(3, 'Sakamoto Days', 29, NOW - 4 * D, false),   // aired days ago, missing
+    { ...cal(6, 'Seen Elsewhere', 9, NOW - 5 * D, false), watched: true },
     cal(5, 'Other Show', 7, NOW + 3 * D, false),       // future, different day
   ]),
   getAniListConnectionStatus: vi.fn(async () => true),
@@ -73,6 +74,13 @@ describe('DashboardView home layout', () => {
   });
   afterEach(() => {
     document.body.innerHTML = '';
+  });
+
+  it('does not list a watched episode as a missing download', async () => {
+    createClassComponent({ component: DashboardView, target: document.getElementById('app')! });
+    await settle();
+    expect(sectionText('missing-downloads')).toContain('One Piece');
+    expect(sectionText('missing-downloads')).not.toContain('Seen Elsewhere');
   });
 
   it('lists Watching/Planning shows that are not in Sonarr, and Ignore removes one', async () => {

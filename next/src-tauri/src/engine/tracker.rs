@@ -8,7 +8,7 @@ use crate::engine::player_registry::builtin_player_registry;
 use crate::engine::runtime::EngineState;
 use crate::engine::scanner::{scan_active_players, ScanResult, ScannerConfig};
 use crate::engine::session::{
-    advance_session, passes_min_watch, process_scan_result, superseded_by, watched_long_enough,
+    advance_session, passes_min_watch, pick_player, process_scan_result, superseded_by, watched_long_enough,
     ActivePlayback, EndedPlayback, Observation, SessionKey,
 };
 
@@ -174,7 +174,8 @@ pub async fn run_tracking_loop(
             .unwrap_or_default();
 
         // Update watching status — lock scope must not span .await
-        let observed: Observation = if let Some(result) = scan.players.first() {
+        let picked = pick_player(&state, &scan.players, session.as_ref()).await;
+        let observed: Observation = if let Some(result) = scan.players.get(picked) {
             let processed = process_tick(&state, result.clone(), session.as_ref(), unix_now()).await;
             let identified = match &processed {
                 Ok(Some(key)) => Some(key),

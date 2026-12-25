@@ -173,3 +173,19 @@ describe('describePrefsProblem', () => {
     expect(text.action).toBe('Try again');
   });
 });
+
+describe('after a failed load', () => {
+  it('never writes defaults over the saved settings', async () => {
+    const calls: string[] = [];
+    resetPrefs();
+    await initPrefs(async (command) => {
+      calls.push(command);
+      throw new Error('database is locked');
+    });
+    setPref('anivault-library-filter', 'watching');
+    await flushPrefs();
+    expect(getPref('anivault-library-filter')).toBe('watching');
+    expect(calls).toEqual(['get_ui_prefs']);
+    expect(get(prefsError)?.kind).toBe('load');
+  });
+});

@@ -109,9 +109,18 @@ async fn wait_for_matching_callback(
 ) -> anyhow::Result<String> {
     loop {
         let (stream, _) = listener.accept().await?;
-        match handle_callback_connection(stream, expected_state).await? {
-            Some(code) => return Ok(code),
-            None => continue,
+        // Browsers open spare connections they never use, and other programs may
+        // probe the port. Neither may end the sign-in or hold it up.
+        let handled = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            handle_callback_connection(stream, expected_state),
+        )
+        .await;
+        match handled {
+            Ok(Ok(Some(code))) => return Ok(code),
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => tracing::warn!("ignoring a broken sign-in connection: {e}"),
+            Err(_) => tracing::debug!("ignoring a silent sign-in connection"),
         }
     }
 }
@@ -172,4 +181,22 @@ fn parse_query_param(path: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_broken_local_connection_does_not_end_the_sign_in() {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let wait = tokio::spawn(async move { wait_for_matching_callback(listener, "s").await });
+        for request in [&b"\xff\xfe\n"[..], &b"GET /?code=abc&state=s HTTP/1.1\r\n\r\n"[..]] {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream.write_all(request).await.unwrap();
+        }
+        assert_eq!(wait.await.unwrap().unwrap(), "abc");
+    }
 }

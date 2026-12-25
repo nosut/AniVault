@@ -175,7 +175,7 @@
     .sort((a, b) => (a.airing_at ?? 0) - (b.airing_at ?? 0))[0] ?? null;
 
   $: missingEntries = calendarEntries
-    .filter(e => e.airing_at != null && e.airing_at <= now && !e.has_file)
+    .filter(e => e.airing_at != null && e.airing_at <= now && !e.has_file && !e.watched)
     .sort((a, b) => (a.airing_at ?? 0) - (b.airing_at ?? 0))
     .slice(0, 8);
 
@@ -184,7 +184,7 @@
   // (anime_id, episode) aired without a file, for the "not downloaded" label.
   $: missingSet = new Set(
     calendarEntries
-      .filter(e => e.airing_at != null && e.airing_at <= now && !e.has_file && e.next_episode != null)
+      .filter(e => e.airing_at != null && e.airing_at <= now && !e.has_file && !e.watched && e.next_episode != null)
       .map(e => `${e.anime_id}:${e.next_episode}`),
   );
 

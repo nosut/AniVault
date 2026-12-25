@@ -37,7 +37,7 @@
     try {
       // Import the anime locally first — list_entry has a foreign key to the
       // anime table, so adding a show straight from AniList would otherwise fail.
-      await importAnilistAnime(animeId);
+      await importAnilistAnime(animeId, 'plan_to_watch');
       // updateListEntry also queues the AniList push with this status.
       await updateListEntry(animeId, { status: 'plan_to_watch' });
       libraryIds.add(animeId);

@@ -849,6 +849,27 @@ pub async fn import_anime_from_anilist(state: &EngineState, anime_id: i64) -> an
     Ok(())
 }
 
+/// Whether to look up a missing synopsis now. Notes the attempt; the same show
+/// is left alone for ten minutes after it.
+fn synopsis_lookup_due(state: &EngineState, anime_id: i64) -> bool {
+    let mut tried = state.synopsis_tried.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    if tried.get(&anime_id).is_some_and(|t| now.duration_since(*t).as_secs() < 600) {
+        return false;
+    }
+    tried.insert(anime_id, now);
+    true
+}
+
+/// Run `work` on its own task, waiting at most `limit` for it. Work that takes
+/// longer still finishes; only the waiting stops.
+async fn within<T: Send + 'static>(
+    limit: std::time::Duration,
+    work: impl std::future::Future<Output = T> + Send + 'static,
+) -> Option<T> {
+    tokio::time::timeout(limit, tokio::spawn(work)).await.ok()?.ok()
+}
+
 pub async fn fetch_anime_detail_inner(
     anime_id: i64,
     state: &EngineState,
@@ -868,11 +889,18 @@ pub async fn fetch_anime_detail_inner(
     // Backfill a missing synopsis from AniList. Shows imported via the fast
     // bulk-match path have no description (the search endpoint doesn't return
     // one); fetch it on first detail view. Best-effort — stays empty if offline.
-    if detail.synopsis.as_deref().unwrap_or("").trim().is_empty()
-        && import_anime_from_anilist(state, anime_id).await.is_ok()
-    {
-        if let Ok(d) = state.storage.anime_detail(anime_id).await {
-            detail = d;
+    // A slow or rate-limited AniList must not hold up local data: after a short
+    // wait the lookup carries on by itself and shows on the next visit.
+    if detail.synopsis.as_deref().unwrap_or("").trim().is_empty() && synopsis_lookup_due(state, anime_id) {
+        let lookup = state.clone();
+        let done = within(std::time::Duration::from_secs(2), async move {
+            import_anime_from_anilist(&lookup, anime_id).await
+        })
+        .await;
+        if let Some(Ok(())) = done {
+            if let Ok(d) = state.storage.anime_detail(anime_id).await {
+                detail = d;
+            }
         }
     }
 
@@ -1431,8 +1459,10 @@ pub async fn connect_sonarr_inner(
 ) -> anyhow::Result<()> {
     let client = SonarrClient::new(url.to_string(), api_key.to_string());
 
-    // Validate connection
+    // Validate the connection, then import, and only then save: a failure on
+    // the way must not leave Settings showing a connection that never worked.
     client.validate_connection().await?;
+    crate::engine::sonarr::import::import_sonarr_series(&client, &state.storage).await?;
 
     // Store settings
     let url_json = serde_json::to_string(url)?;
@@ -1447,9 +1477,6 @@ pub async fn connect_sonarr_inner(
         .storage
         .set_setting("sonarr.api_key", &encrypted_key, now)
         .await?;
-
-    // Import series
-    crate::engine::sonarr::import::import_sonarr_series(&client, &state.storage).await?;
 
     Ok(())
 }
@@ -3405,15 +3432,19 @@ pub async fn map_folder_to_anime(
         .map_err(command_error)
 }
 
-pub async fn import_anilist_anime_inner(state: &EngineState, anime_id: i64) -> anyhow::Result<()> {
+pub async fn import_anilist_anime_inner(
+    state: &EngineState,
+    anime_id: i64,
+    status: &str,
+) -> anyhow::Result<()> {
     import_anime_from_anilist(state, anime_id).await?;
-    // Add to the library as "watching" — but only if it isn't already tracked,
+    // Add to the library with `status` — but only if it isn't already tracked,
     // so an existing status / progress is never downgraded.
     if state.storage.get_list_entry(anime_id).await?.is_none() {
         let now = unix_now_inner()?;
         state
             .storage
-            .upsert_list_entry_progress(anime_id, "watching", 0, now)
+            .upsert_list_entry_progress(anime_id, status, 0, now)
             .await?;
     }
     Ok(())
@@ -3421,13 +3452,14 @@ pub async fn import_anilist_anime_inner(state: &EngineState, anime_id: i64) -> a
 
 /// Import an anime from AniList by id (used when the file manager's "search
 /// AniList" flow maps a file to a show not yet in the local library) and add it
-/// to the library as "watching".
+/// to the library as `status`, "watching" unless told otherwise.
 #[tauri::command]
 pub async fn import_anilist_anime(
     anime_id: i64,
+    status: Option<String>,
     state: tauri::State<'_, EngineState>,
 ) -> Result<(), String> {
-    import_anilist_anime_inner(&state, anime_id)
+    import_anilist_anime_inner(&state, anime_id, status.as_deref().unwrap_or("watching"))
         .await
         .map_err(command_error)
 }
@@ -3467,36 +3499,97 @@ fn is_season_episode_token(tok: &str) -> bool {
     i != e_digits
 }
 
-/// Derive a series key from a file path: the filename portion before the
-/// `SxxExx` marker (e.g. "Cyberpunk - Edgerunners"), falling back to the parent
-/// folder name, then the bare filename.
-fn series_key_from_path(path: &str) -> String {
-    let stem = std::path::Path::new(path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(path);
-    let parts: Vec<&str> = stem.split(" - ").collect();
-    let mut series_parts: Vec<&str> = Vec::new();
-    for p in &parts {
-        if is_season_episode_token(p) {
+/// The show and season a file belongs to, for bulk matching: the filename
+/// before its `SxxExx` marker, else the nearest folder that isn't just
+/// "Season 2" or "Specials", else the bare filename. Season 0 is specials;
+/// `None` means nothing named one. `roots` are the library folders, whose own
+/// names say nothing about a show.
+fn deep_match_group(path: &str, roots: &[String]) -> (String, Option<i32>) {
+    let path = std::path::Path::new(path);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+    let mut season = None;
+    let mut title_parts: Vec<&str> = Vec::new();
+    for part in stem.split(" - ") {
+        if is_season_episode_token(part) {
+            season = part.trim()[1..].split(['E', 'e']).next().and_then(|s| s.parse().ok());
             break;
         }
-        series_parts.push(p);
+        title_parts.push(part);
     }
-    let key = series_parts.join(" - ").trim().to_string();
-    if !key.is_empty() && key != stem {
-        return key;
+    let title = title_parts.join(" - ").trim().to_string();
+    if !title.is_empty() && season.is_some() {
+        return (title, season);
     }
-    if let Some(parent) = std::path::Path::new(path)
-        .parent()
-        .and_then(|p| p.file_name())
-        .and_then(|n| n.to_str())
-    {
-        if !parent.is_empty() {
-            return parent.to_string();
+    for dir in path.ancestors().skip(1) {
+        if roots.iter().any(|r| std::path::Path::new(r) == dir) {
+            break;
+        }
+        let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+            break;
+        };
+        let marker = match name.to_lowercase().as_str() {
+            "specials" | "special" => Some(0),
+            _ => library_scanner::season_marker(name),
+        };
+        match marker {
+            Some(n) => season = season.or(Some(n)),
+            None => return (name.to_string(), season),
         }
     }
-    stem.to_string()
+    (stem.to_string(), season)
+}
+
+/// What to search AniList for to find a group's entry.
+fn deep_match_query(title: &str, season: Option<i32>) -> String {
+    match season {
+        Some(n) if n > 1 => format!("{title} Season {n}"),
+        _ => title.to_string(),
+    }
+}
+
+/// The search result that confidently is `title`'s given season. AniList has a
+/// separate entry per season, so an entry naming another season never matches,
+/// and specials (season 0) are left for the user.
+fn best_deep_match<'a>(
+    title: &str,
+    season: Option<i32>,
+    results: &'a [crate::engine::anilist::client::SearchAnimeResult],
+) -> Option<&'a crate::engine::anilist::client::SearchAnimeResult> {
+    use crate::engine::matcher::score_titles_json;
+    use crate::engine::parser::season_in_title;
+    const AUTO_THRESHOLD: u8 = 80;
+
+    // A folder may name the season itself ("Show 2nd Season").
+    let wanted = season.or_else(|| season_in_title(title)).unwrap_or(1);
+    if wanted == 0 {
+        return None;
+    }
+    let mut best = None;
+    let mut best_score = AUTO_THRESHOLD - 1;
+    for r in results {
+        let named = r
+            .title
+            .as_ref()
+            .and_then(|t| [&t.english, &t.romaji].into_iter().flatten().find_map(|t| season_in_title(t)));
+        let titles = titles_json_from_search(r);
+        let score = if named.is_some_and(|n| n != wanted) {
+            0
+        } else if wanted == 1 || named == Some(wanted) {
+            score_titles_json(title, &titles)
+        } else {
+            // Nothing in the main titles names the season; a synonym may.
+            [format!("{title} Season {wanted}"), format!("{title} {wanted}")]
+                .iter()
+                .map(|q| score_titles_json(q, &titles))
+                .max()
+                .unwrap_or(0)
+        };
+        if score > best_score {
+            best_score = score;
+            best = Some(r);
+        }
+    }
+    best
 }
 
 fn titles_json_from_search(r: &crate::engine::anilist::client::SearchAnimeResult) -> String {
@@ -3572,26 +3665,23 @@ pub async fn deep_match_via_anilist_inner(state: &EngineState) -> anyhow::Result
 
     // Group unmapped, non-ignored files by series.
     let files = state.storage.list_file_index(100_000, 0).await?;
-    let mut groups: std::collections::HashMap<String, Vec<(String, i32)>> =
+    let roots = library_scanner::get_library_folders(&state.storage).await?;
+    let mut groups: std::collections::HashMap<(String, Option<i32>), Vec<(String, Option<i32>)>> =
         std::collections::HashMap::new();
     for f in &files {
         if f.ignored || f.anime_id.is_some() {
             continue;
         }
-        let episode = match f.episode {
-            Some(e) if e > 0 => e,
-            _ => {
-                let name = std::path::Path::new(&f.file_path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&f.file_path);
-                crate::engine::parser::parse_filename(name, None)
-                    .map(|p| p.episode_number)
-                    .filter(|e| *e > 0)
-                    .unwrap_or(1)
-            }
-        };
-        let key = series_key_from_path(&f.file_path);
+        let episode = f.episode.filter(|e| *e > 0).or_else(|| {
+            let name = std::path::Path::new(&f.file_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&f.file_path);
+            crate::engine::parser::parse_filename(name, None)
+                .map(|p| p.episode_number)
+                .filter(|e| *e > 0)
+        });
+        let key = deep_match_group(&f.file_path, &roots);
         groups
             .entry(key)
             .or_default()
@@ -3604,35 +3694,27 @@ pub async fn deep_match_via_anilist_inner(state: &EngineState) -> anyhow::Result
     let mut unmatched: Vec<String> = Vec::new();
 
     const BATCH: usize = 8;
-    const AUTO_THRESHOLD: u8 = 80;
 
-    let keys: Vec<String> = groups.keys().cloned().collect();
+    let keys: Vec<(String, Option<i32>)> = groups.keys().cloned().collect();
     let total_chunks = keys.len().div_ceil(BATCH);
     for (chunk_i, chunk) in keys.chunks(BATCH).enumerate() {
-        let results = search_multi_with_retry(&client, chunk).await?;
+        let queries: Vec<String> = chunk.iter().map(|(t, s)| deep_match_query(t, *s)).collect();
+        let results = search_multi_with_retry(&client, &queries).await?;
         for (ki, key) in chunk.iter().enumerate() {
-            let mut best: Option<&crate::engine::anilist::client::SearchAnimeResult> = None;
-            let mut best_score: u8 = 0;
-            if let Some(candidates) = results.get(ki) {
-                for c in candidates {
-                    let score =
-                        crate::engine::matcher::score_titles_json(key, &titles_json_from_search(c));
-                    if score > best_score {
-                        best_score = score;
-                        best = Some(c);
-                    }
-                }
-            }
-
-            match (best_score >= AUTO_THRESHOLD, best) {
-                (true, Some(r)) => {
+            let best = results.get(ki).and_then(|found| best_deep_match(&key.0, key.1, found));
+            match best {
+                Some(r) => {
                     // Import straight from the search result — no extra Media(id)
                     // AniList call — then map the whole series locally.
                     import_search_result_as_watching(state, r, now).await?;
                     if let Some(group_files) = groups.get(key) {
                         let mappings: Vec<(String, i64, i32)> = group_files
                             .iter()
-                            .map(|(p, ep)| (p.clone(), r.id, *ep))
+                            // An unknown episode stays unknown (0), except in a
+                            // movie, where there is only one it can be.
+                            .map(|(p, ep)| {
+                                (p.clone(), r.id, ep.unwrap_or(i32::from(r.episodes == Some(1))))
+                            })
                             .collect();
                         state
                             .storage
@@ -3642,7 +3724,10 @@ pub async fn deep_match_via_anilist_inner(state: &EngineState) -> anyhow::Result
                         files_mapped += group_files.len();
                     }
                 }
-                _ => unmatched.push(key.clone()),
+                None => unmatched.push(match key.1 {
+                    Some(0) => format!("{} (specials)", key.0),
+                    _ => deep_match_query(&key.0, key.1),
+                }),
             }
         }
 
@@ -4531,5 +4616,47 @@ mod tests {
         let un = up_next_from(1, "Show".into(), None, 3, &files).expect("has next");
         assert_eq!(un.episode, 4);
         assert!(un.file_path.contains("e4"));
+    }
+
+    #[test]
+    fn deep_match_groups_split_seasons_and_look_past_season_folders() {
+        let roots = vec!["Y:\\Anime".to_string()];
+        let group = |p: &str| deep_match_group(p, &roots);
+        assert_eq!(group("Y:\\Anime\\Show\\Show - S01E05 - x.mkv"), ("Show".into(), Some(1)));
+        assert_eq!(group("Y:\\Anime\\Show\\Show - S02E05 - x.mkv"), ("Show".into(), Some(2)));
+        assert_eq!(group("Y:\\Anime\\Show\\Season 2\\05.mkv"), ("Show".into(), Some(2)));
+        assert_eq!(group("Y:\\Anime\\Show\\Specials\\01.mkv"), ("Show".into(), Some(0)));
+        // The library folder's own name says nothing about the show.
+        assert_eq!(group("Y:\\Anime\\Season 2\\05.mkv").0, "05");
+    }
+
+    #[test]
+    fn deep_match_picks_the_entry_for_the_season() {
+        let result = |id: i64, romaji: &str| -> crate::engine::anilist::client::SearchAnimeResult {
+            serde_json::from_value(serde_json::json!({ "id": id, "title": { "romaji": romaji } })).unwrap()
+        };
+        let results = [result(1, "Show Name"), result(2, "Show Name 2nd Season"), result(3, "Show Name 3rd Season")];
+        let pick = |season, results: &[_]| best_deep_match("Show Name", season, results).map(|r| r.id);
+        assert_eq!(pick(None, &results), Some(1));
+        assert_eq!(pick(Some(1), &results), Some(1));
+        assert_eq!(pick(Some(2), &results), Some(2));
+        assert_eq!(pick(Some(4), &results), None, "no entry for that season");
+        assert_eq!(pick(Some(0), &results), None, "specials are left for the user");
+        assert_eq!(pick(Some(1), &results[1..]), None, "a sequel is not season 1");
+    }
+
+    #[tokio::test]
+    async fn slow_background_work_stops_being_waited_for_but_still_finishes() {
+        let done = std::sync::Arc::new(tokio::sync::Notify::new());
+        let signal = done.clone();
+        let started = std::time::Instant::now();
+        let out = within(std::time::Duration::from_millis(50), async move {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            signal.notify_one();
+        })
+        .await;
+        assert!(out.is_none());
+        assert!(started.elapsed() < std::time::Duration::from_millis(350));
+        tokio::time::timeout(std::time::Duration::from_secs(5), done.notified()).await.unwrap();
     }
 }

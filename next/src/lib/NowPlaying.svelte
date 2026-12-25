@@ -42,15 +42,15 @@
   $: autoTracked = topCandidate ? (topCandidate.confidence >= 80 || topCandidate.match_source === 'file_index') : false;
 
   $: {
-    const last = events.at(-1);
-    if (last) {
-      if ('PlaybackDetected' in last) {
-        const pd = last.PlaybackDetected;
+    // A poll can bring several events; the newest of each kind wins.
+    for (const event of events) {
+      if ('PlaybackDetected' in event) {
+        const pd = event.PlaybackDetected;
         lastPlaybackEvent = pd;
         playbackCandidates = pd.candidates;
         lastEvent = `Detected: ${pd.player_name}${pd.episode_guess ? ` ep ${pd.episode_guess}` : ''}`;
-      } else if ('ProgressAdvanced' in last) {
-        const pa = last.ProgressAdvanced;
+      } else if ('ProgressAdvanced' in event) {
+        const pa = event.ProgressAdvanced;
         lastEvent = `Progress: anime ${pa.anime_id} ep ${pa.new_episode}`;
       }
     }
@@ -105,7 +105,9 @@
   async function handleConfirm(animeId: number) {
     const filePath = status.watching?.file_path;
     const episode = status.watching?.episode_guess ?? 0;
-    if (!filePath || episode <= 0) return;
+    // Episode 0 is "unknown": the backend records a movie's only episode, or
+    // says why it can't tell.
+    if (!filePath) return;
     confirming = animeId;
     actionError = null;
     try {

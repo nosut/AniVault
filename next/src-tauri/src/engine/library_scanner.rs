@@ -65,14 +65,22 @@ struct FileQueries {
 /// folder name like "season 2" or "s01". These contribute no title signal
 /// and cause false matches when used as search queries against anime titles.
 fn is_season_marker(name: &str) -> bool {
+    season_marker(name).is_some()
+}
+
+/// The season a pure season-marker folder name stands for.
+pub(crate) fn season_marker(name: &str) -> Option<i32> {
     let lower = name.to_lowercase();
-    // "season N" where N is one or more ASCII digits (e.g. "season 2", "season 12")
-    if let Some(rest) = lower.strip_prefix("season ") {
-        return !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit());
+    // "season N" where N is one or more ASCII digits (e.g. "season 2", "season 12"),
+    // or "sN" / "sNN" exactly (e.g. "s1", "s02", "S12").
+    let digits = match lower.strip_prefix("season ") {
+        Some(rest) => rest,
+        None => lower.strip_prefix('s').filter(|d| d.len() <= 2)?,
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
     }
-    // "sN" or "sNN" exactly (e.g. "s1", "s02", "S12") — 2-3 total characters
-    matches!(lower.len(), 2 | 3) && lower.starts_with('s')
-        && lower[1..].chars().all(|c| c.is_ascii_digit())
+    digits.parse().ok()
 }
 
 fn file_queries(file_path: &Path) -> FileQueries {
@@ -736,8 +744,24 @@ pub async fn detect_mapping_conflicts(
 /// false for *any* error, so a permission problem or a share that is briefly
 /// unreachable would read as "deleted" and prune the row, manual mappings
 /// included.
+///
+/// Windows also says "not found" for everything behind a folder link whose
+/// drive or share is offline, so the nearest folder still there must be
+/// reachable too.
 pub(crate) fn confirmed_missing(path: &str) -> bool {
-    matches!(std::fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    let not_found = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    if !matches!(std::fs::metadata(path), Err(e) if not_found(&e)) {
+        return false;
+    }
+    for dir in Path::new(path).ancestors().skip(1) {
+        // `symlink_metadata` sees the link itself, `readable_dir` its target.
+        match std::fs::symlink_metadata(dir) {
+            Ok(_) => return readable_dir(dir),
+            Err(e) if not_found(&e) => {}
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 /// A folder that can be listed right now. Stronger than `exists`, which is
@@ -1147,5 +1171,27 @@ mod tests {
             "expected series folder 'One Punch Man Season 2' in queries, got {:?}",
             fq.all
         );
+    }
+
+    #[test]
+    fn a_file_behind_a_dead_folder_link_is_not_confirmed_missing() {
+        let dir = std::env::temp_dir().join(format!("av_deadlink_{}", std::process::id()));
+        let target = dir.join("target");
+        std::fs::create_dir_all(target.join("Show")).unwrap();
+        let link = dir.join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let file = link.join("Show").join("ep01.mkv");
+        let file = file.to_str().unwrap();
+        assert!(super::confirmed_missing(file), "the link works, so the file is really gone");
+        std::fs::remove_dir_all(&target).unwrap();
+        assert!(!super::confirmed_missing(file), "the drive behind the link is offline");
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

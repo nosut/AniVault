@@ -441,7 +441,19 @@
     }
   }
 
+  // Disconnecting forgets every show mapping, including ones made by hand, so
+  // it takes a second click. The armed state expires on its own.
+  let confirmingDisconnect = false;
+  let confirmDisconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  function armDisconnect() {
+    confirmingDisconnect = true;
+    clearTimeout(confirmDisconnectTimer);
+    confirmDisconnectTimer = setTimeout(() => { confirmingDisconnect = false; }, 4000);
+  }
+
   async function handleDisconnectSonarr() {
+    confirmingDisconnect = false;
+    clearTimeout(confirmDisconnectTimer);
     sonarrConnecting = true;
     try {
       await disconnectSonarr();
@@ -587,6 +599,7 @@
   });
 
   onDestroy(() => {
+    clearTimeout(confirmDisconnectTimer);
     if (startupSaveTimer) clearTimeout(startupSaveTimer);
     if (trackingSaveTimer) clearTimeout(trackingSaveTimer);
   });
@@ -965,10 +978,10 @@
               <button
                 type="button"
                 class="action-btn danger"
-                on:click={handleDisconnectSonarr}
+                on:click={confirmingDisconnect ? handleDisconnectSonarr : armDisconnect}
                 disabled={sonarrConnecting}
               >
-                Disconnect
+                {confirmingDisconnect ? 'Disconnect and forget show mappings?' : 'Disconnect'}
               </button>
             </div>
 

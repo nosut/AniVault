@@ -25,15 +25,20 @@
     }
   }
 
+  // Keystrokes overlap; only the latest search may show its results.
+  let searchSeq = 0;
+
   async function search(q: string) {
+    const seq = ++searchSeq;
     loading = true;
     error = null;
     try {
-      results = await searchLibrary(q, null, 10, 0);
+      const found = await searchLibrary(q, null, 10, 0);
+      if (seq === searchSeq) results = found;
     } catch (e) {
-      error = { ...explainError("Your library couldn't be searched.", e), retry: () => search(q) };
+      if (seq === searchSeq) error = { ...explainError("Your library couldn't be searched.", e), retry: () => search(q) };
     } finally {
-      loading = false;
+      if (seq === searchSeq) loading = false;
     }
   }
 

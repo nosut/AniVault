@@ -273,7 +273,12 @@
   // lowest-id subset re-sorted to look complete.
   const LIBRARY_FETCH_LIMIT = 10000;
 
+  // Only the newest load may write: a slow search must not land on top of a
+  // tab chosen after it.
+  let loadSeq = 0;
+
   async function load() {
+    const seq = ++loadSeq;
     loading = true;
     error = null;
     try {
@@ -281,6 +286,7 @@
       // matches from every status show up. With no query, the tab filters as usual.
       const searchFilter = query.trim() ? null : statusFilter;
       const results = await searchLibrary(query, searchFilter, LIBRARY_FETCH_LIMIT, 0);
+      if (seq !== loadSeq) return;
       entries = results;
       // Only the first load after a remount prunes: a show deleted or moved to
       // another status from its detail page must not come back still checked.
@@ -293,18 +299,22 @@
         loadEpisodeFiles(results);
       }
     } catch (e) {
-      error = explainError("Your library couldn't be loaded.", e);
+      if (seq === loadSeq) error = explainError("Your library couldn't be loaded.", e);
     } finally {
-      loading = false;
-      dispatch('loaded');
+      if (seq === loadSeq) {
+        loading = false;
+        dispatch('loaded');
+      }
     }
   }
 
   async function loadEpisodeFiles(entries: LibraryEntry[]) {
     try {
       const byId = await getEpisodeFilesBulk(entries.map((e) => e.anime_id));
-      for (const [id, files] of byId) {
-        if (files.length > 0) episodeFilesMap.set(id, files);
+      for (const { anime_id } of entries) {
+        const files = byId.get(anime_id) ?? [];
+        if (files.length > 0) episodeFilesMap.set(anime_id, files);
+        else episodeFilesMap.delete(anime_id);
       }
     } catch {}
     episodeFilesMap = new Map(episodeFilesMap);
@@ -1256,25 +1266,26 @@
         </tbody>
       </table>
     </div>
-    {#if selectedIds.size > 0}
-      <div class="batch-bar">
-        <span class="batch-count">{selectedIds.size} selected</span>
-        <button class="action-btn" on:click={batchSetStatus('watching')}>Watching</button>
-        <button class="action-btn" on:click={batchSetStatus('completed')}>Completed</button>
-        <button class="action-btn" on:click={batchSetStatus('on_hold')}>On Hold</button>
-        <button class="action-btn" on:click={batchSetStatus('dropped')}>Dropped</button>
-        <button class="action-btn" on:click={batchSetStatus('plan_to_watch')}>Plan to Watch</button>
-        <button class="action-btn" on:click={batchIncrementProgress}>+1 Ep</button>
-        <button class="action-btn" on:click={batchCleanup} title="Unmonitor in Sonarr and delete files, keeping the shows">Clean up</button>
-        <button class="action-btn" on:click={batchRemonitor} title="Monitor in Sonarr again and search for episodes">Monitor</button>
-        {#if confirmingDelete}
-          <button class="action-btn danger" on:click={confirmBatchDelete}>Confirm delete {selectedIds.size}</button>
-          <button class="action-btn" on:click={cancelBatchDelete}>Cancel</button>
-        {:else}
-          <button class="action-btn danger" on:click={armBatchDelete}>Delete</button>
-        {/if}
-      </div>
-    {/if}
+  {/if}
+
+  {#if selectedIds.size > 0}
+    <div class="batch-bar">
+      <span class="batch-count">{selectedIds.size} selected</span>
+      <button class="action-btn" on:click={batchSetStatus('watching')}>Watching</button>
+      <button class="action-btn" on:click={batchSetStatus('completed')}>Completed</button>
+      <button class="action-btn" on:click={batchSetStatus('on_hold')}>On Hold</button>
+      <button class="action-btn" on:click={batchSetStatus('dropped')}>Dropped</button>
+      <button class="action-btn" on:click={batchSetStatus('plan_to_watch')}>Plan to Watch</button>
+      <button class="action-btn" on:click={batchIncrementProgress}>+1 Ep</button>
+      <button class="action-btn" on:click={batchCleanup} title="Unmonitor in Sonarr and delete files, keeping the shows">Clean up</button>
+      <button class="action-btn" on:click={batchRemonitor} title="Monitor in Sonarr again and search for episodes">Monitor</button>
+      {#if confirmingDelete}
+        <button class="action-btn danger" on:click={confirmBatchDelete}>Confirm delete {selectedIds.size}</button>
+        <button class="action-btn" on:click={cancelBatchDelete}>Cancel</button>
+      {:else}
+        <button class="action-btn danger" on:click={armBatchDelete}>Delete</button>
+      {/if}
+    </div>
   {/if}
 
   {#if ctxMenu}

@@ -315,6 +315,13 @@ pub async fn confirm_identification(
     episode: i32,
 ) -> anyhow::Result<()> {
     let now = crate::commands::unix_now_inner()?;
+    let episode = if episode > 0 {
+        episode
+    } else {
+        crate::engine::session::only_episode(state, anime_id).await?.ok_or_else(|| {
+            anyhow::anyhow!("The file name has no episode number. Map the file in the file manager instead.")
+        })?
+    };
 
     // mpv and VLC expose only a window title, which the scanner reports as the
     // file path and the Now Playing Confirm button passes straight through here.
@@ -348,11 +355,8 @@ pub async fn confirm_identification(
     // confident automatic match would. Without this a window-title confirm
     // (which writes no mapping) recorded nothing and the same low-confidence
     // candidates came straight back on the next tick.
-    if episode > 0 {
-        let path = looks_like_path(file_path).then_some(file_path);
-        crate::engine::session::record_progress(state, anime_id, episode, None, path, "confirmed")
-            .await?;
-    }
+    let path = looks_like_path(file_path).then_some(file_path);
+    crate::engine::session::record_progress(state, anime_id, episode, None, path, "confirmed").await?;
 
     Ok(())
 }

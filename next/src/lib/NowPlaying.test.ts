@@ -24,7 +24,7 @@ vi.mock('./api', () => ({
   openContainingFolder: vi.fn(async () => {}),
 }));
 
-import { getTrackingStatus, openEpisodeFile } from './api';
+import { confirmIdentification, getTrackingStatus, openEpisodeFile } from './api';
 import { resetPlaybackForTests } from './playback';
 import { getPref, resetPrefs, setPref } from './prefs';
 import NowPlaying from './NowPlaying.svelte';
@@ -98,5 +98,25 @@ describe('NowPlaying card', () => {
     await settle();
     target.querySelector<HTMLButtonElement>('.np-open')!.click();
     expect(onOpen).toHaveBeenCalled();
+  });
+
+  it('offers the match candidates when another event follows in the same batch', async () => {
+    vi.mocked(getTrackingStatus).mockResolvedValue({
+      active: true,
+      watching: { player_name: 'mpv', file_path: 'Movie.mkv', window_title: 'Movie.mkv', episode_guess: null, anime_id: null },
+    });
+    const el = render({
+      events: [
+        { PlaybackDetected: { player_name: 'mpv', file_path: 'Movie.mkv', window_title: 'Movie.mkv', episode_guess: null, candidates: [{ anime_id: 9, title: 'A Movie', confidence: 45, match_source: 'title_match' }], detected_at_unix: 1 } },
+        { SyncQueued: { anime_id: 1, service: 'anilist' } },
+      ],
+    });
+    await settle();
+    expect(el.textContent).toContain('A Movie');
+
+    // A movie names no episode; the backend knows it can only be the first.
+    el.querySelector<HTMLButtonElement>('.confirm-btn')!.click();
+    await settle();
+    expect(confirmIdentification).toHaveBeenCalledWith('Movie.mkv', 9, 0);
   });
 });

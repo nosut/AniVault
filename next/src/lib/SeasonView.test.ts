@@ -295,7 +295,7 @@ describe('SeasonView new-releases band', () => {
     addBtn.click();
     await settle();
 
-    expect(vi.mocked(importAnilistAnime)).toHaveBeenCalledWith(7);
+    expect(vi.mocked(importAnilistAnime)).toHaveBeenCalledWith(7, 'plan_to_watch');
     expect(onSelect).not.toHaveBeenCalled();
 
     unmount(component);

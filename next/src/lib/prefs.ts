@@ -68,7 +68,9 @@ function readLegacy(): Record<string, string> {
 }
 
 export async function initPrefs(invokeFn: InvokeFn = tauriInvoke): Promise<void> {
-  writer = invokeFn;
+  // No writer until the saved values are in: after a failed load the views run
+  // on defaults, and saving those would replace the user's settings.
+  writer = null;
   type UiPrefs = { prefs: Record<string, string>; imported: boolean };
   let loaded: UiPrefs;
   try {
@@ -77,6 +79,7 @@ export async function initPrefs(invokeFn: InvokeFn = tauriInvoke): Promise<void>
     report('load', 'get_ui_prefs', e);
     return;
   }
+  writer = invokeFn;
   if (!loaded.imported) {
     const legacy = readLegacy();
     try {

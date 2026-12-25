@@ -230,3 +230,37 @@ async fn a_longer_title_does_not_record_progress_on_the_shorter_show() {
     assert!(process_scan_result(&state, r, |_| true).await.unwrap().is_none());
     assert!(state.storage.get_list_entry(1).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn a_mapped_movie_is_tracked_as_its_only_episode() {
+    use anivault_core::engine::storage::MappingSource;
+    let state = make_state().await;
+    state.storage.upsert_anime(1, r#"{"romaji":"Kimi no Na wa."}"#, 1, None, 1).await.unwrap();
+    let path = "D:/Anime/Kimi no Na wa.mkv";
+    state.storage.upsert_file_index(path, Some(1), 0, 100, MappingSource::Manual, 1).await.unwrap();
+    let r = make_scan_result("mpv.exe", path, "Kimi no Na wa");
+    let key = process_scan_result(&state, r, |_| true).await.unwrap().expect("identified");
+    assert_eq!(key.episode, 1);
+}
+
+#[tokio::test]
+async fn the_player_showing_a_library_episode_is_picked_over_an_idle_one() {
+    use anivault_core::engine::session::{pick_player, ActivePlayback, SessionKey};
+    let state = make_state().await;
+    state.storage.insert_minimal_anime(1, "Cowboy Bebop").await.unwrap();
+    let players = [
+        make_scan_result("vlc.exe", "VLC media player", "VLC media player"),
+        make_scan_result("mpv.exe", "D:/Anime/Cowboy Bebop - 03.mkv", "Cowboy Bebop - 03"),
+        make_scan_result("kodi.exe", "D:/Anime/Cowboy Bebop - 04.mkv", "Cowboy Bebop - 04"),
+    ];
+    assert_eq!(pick_player(&state, &players, None).await, 1);
+    // With two playing, stay on the one already being followed.
+    let session = ActivePlayback {
+        key: SessionKey { anime_id: 1, episode: 4, file_key: String::new() },
+        started_at: 0,
+        last_seen_at: 0,
+        missed_ticks: 0,
+    };
+    assert_eq!(pick_player(&state, &players, Some(&session)).await, 2);
+    assert_eq!(pick_player(&state, &players[..1], None).await, 0);
+}

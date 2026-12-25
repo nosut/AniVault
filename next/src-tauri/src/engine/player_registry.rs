@@ -15,6 +15,10 @@ pub fn builtin_player_registry() -> Vec<PlayerDef> {
             window_title_hint: Some("Kodi".to_string()),
         },
         PlayerDef {
+            process_name: "mpc-be.exe".to_string(),
+            window_title_hint: Some("Media Player Classic".to_string()),
+        },
+        PlayerDef {
             process_name: "mpc-be64.exe".to_string(),
             window_title_hint: Some("Media Player Classic".to_string()),
         },
@@ -35,8 +39,20 @@ pub fn builtin_player_registry() -> Vec<PlayerDef> {
             window_title_hint: Some("mpv".to_string()),
         },
         PlayerDef {
-            process_name: "mpv.net.exe".to_string(),
+            process_name: "mpvnet.exe".to_string(),
             window_title_hint: Some("mpv.net".to_string()),
+        },
+        PlayerDef {
+            process_name: "potplayermini64.exe".to_string(),
+            window_title_hint: Some("PotPlayer".to_string()),
+        },
+        PlayerDef {
+            process_name: "potplayermini.exe".to_string(),
+            window_title_hint: Some("PotPlayer".to_string()),
+        },
+        PlayerDef {
+            process_name: "potplayer64.exe".to_string(),
+            window_title_hint: Some("PotPlayer".to_string()),
         },
         PlayerDef {
             process_name: "potplayer.exe".to_string(),
@@ -55,4 +71,16 @@ pub fn builtin_player_registry() -> Vec<PlayerDef> {
             window_title_hint: Some("Windows Media Player".to_string()),
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn players_are_listed_under_their_real_program_names() {
+        let names: Vec<String> =
+            super::builtin_player_registry().into_iter().map(|p| p.process_name).collect();
+        for exe in ["potplayermini64.exe", "potplayermini.exe", "mpvnet.exe", "mpc-be.exe", "mpc-be64.exe"] {
+            assert!(names.iter().any(|n| n == exe), "{exe}");
+        }
+    }
 }

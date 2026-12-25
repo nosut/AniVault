@@ -217,7 +217,10 @@ async fn download(url: &str) -> anyhow::Result<String> {
     let bytes = client.get(url).send().await?.error_for_status()?.bytes().await?;
     tokio::task::spawn_blocking(move || {
         let mut out = String::new();
-        flate2::read::GzDecoder::new(&bytes[..]).read_to_string(&mut out)?;
+        // The real dump is a few megabytes; stop well short of filling memory.
+        const MAX_BYTES: u64 = 64 * 1024 * 1024;
+        let read = flate2::read::GzDecoder::new(&bytes[..]).take(MAX_BYTES).read_to_string(&mut out)?;
+        anyhow::ensure!((read as u64) < MAX_BYTES, "the AniDB title list is implausibly large");
         Ok(out)
     })
     .await?
@@ -292,7 +295,9 @@ pub async fn load_or_refresh(storage: &Storage, data_dir: &Path) -> Option<Arc<A
                 let _ = std::fs::create_dir_all(parent);
             }
             tracing::info!(bytes = dat.len(), "refreshed AniDB title dump");
-            if let Err(e) = std::fs::write(&path, &dat) {
+            // Written aside and swapped in, so a crash can't leave half a file.
+            let partial = path.with_extension("partial");
+            if let Err(e) = std::fs::write(&partial, &dat).and_then(|()| std::fs::rename(&partial, &path)) {
                 tracing::warn!("could not cache AniDB title dump: {e}");
                 return tokio::task::spawn_blocking(move || Arc::new(AniDbTitles::parse(&dat)))
                     .await
