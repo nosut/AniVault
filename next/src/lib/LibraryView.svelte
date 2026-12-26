@@ -1576,27 +1576,28 @@
     background: rgba(255, 255, 255, 0.12);
   }
 
+  /* The title takes every pixel the other columns don't need, at any width:
+     status, next episode and progress size to their content, and the title
+     truncates only when the row is really out of room. */
   .title-cell {
     font-weight: 500;
     color: var(--color-text);
-    max-width: 20rem;
+    width: 100%;
+    max-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
   }
 
-  /* Too narrow for every column at full width: the title gives way first, so
-     progress and Play stay in view. */
   @container (max-width: 60rem) {
     table { min-width: 0; }
     thead th, tbody td { padding-left: 0.5rem; padding-right: 0.5rem; }
-    .title-cell { width: 100%; max-width: 0; }
   }
   @container (max-width: 40rem) {
     .col-thumb { display: none; }
     /* A tab lists a single status, so the column only repeats it. */
     table.one-status .col-status { display: none; }
-    .badge { white-space: nowrap; font-size: 0.68rem; padding: 0.15rem 0.45rem; }
+    .badge { font-size: 0.68rem; padding: 0.15rem 0.45rem; }
   }
 
   .badge {
@@ -1609,6 +1610,7 @@
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.04em;
+    white-space: nowrap;
   }
 
   .no-status {
